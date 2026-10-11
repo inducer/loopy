@@ -1,3 +1,7 @@
+FIXME:
+
+- Work out what shaped arrays look like when interfacing with numpy
+
 # Polyhedral Arrays and Explicit Storage
 
 ## Status and scope
@@ -106,6 +110,8 @@ Ownership says who creates and releases the physical storage object. Array argum
 
 A reuse epoch distinguishes logically different sequential values that may share one physical instance. Its **epoch key** participates in logical identity but is deliberately omitted from physical allocation identity. Reuse is legal only when schedule-aware liveness analysis establishes that the epochs' live ranges do not overlap. Generated-subkernel persistence and allocation/release points are derived from liveness, storage kind, instance scope, and ownership rather than stored as coarse layout metadata.
 
+FIXME: Why is this here?
+
 ### Physical extent
 
 The number of terminal storage elements available within one storage instance. It is **always declared or structurally derived, never inferred by ranging an address expression** (see “Physical extent and allocation”). It is not the number of instances.
@@ -114,13 +120,7 @@ The number of terminal storage elements available within one storage instance. I
 
 ### Motivation
 
-The new semantics are introduced as a new *type*, not as a new address space. An earlier draft added `AddressSpace.UNIVERSAL`; that was rejected for three reasons:
-
-1. `AddressSpace` is an `IntEnum` whose ordering is load-bearing (`max()` is used as a scope join). Adding a non-lattice value there is unsafe.
-2. After normalization the field would be single-valued, so it would carry no information while still participating in callable-specialization identity and hashing.
-3. It invites the reading that the value names a target address space, which it does not.
-
-The discriminator between old-style and new-style arrays is therefore the presence of an `Array` value, and the fact that storage instances have been made explicit is recorded once per kernel in `KernelState`, not once per array.
+The new semantics are introduced as a new *type*, not as a new address space.
 
 ### Definition
 
@@ -130,11 +130,15 @@ class Array:
     """The logical and physical description of one array, without its role."""
 
     shape: namedisl.Set | type[auto]
+    axis_order: Sequence[str]
     layout: ArrayLayout | type[auto]
 
 # Narrowed alias used in annotations after the inference pass.
 ResolvedArray = Array  # with both fields non-`auto`; see `Array.is_resolved`
 ```
+Notes:
+- (Inherently positional, at least so far) Array subscripts matched to named axes via the `axis_order` attribute.
+- The names in `Array.axis_order` must be distinct and must match the axis names in the "out" `DimType` of `Array.shape`.
 
 `Array` deliberately contains nothing else. In particular it does **not** contain `dtype`. Reasons:
 
@@ -163,14 +167,6 @@ class ArrayArg(KernelArgument):
 
 `TemporaryVariable` holds an `Array` plus `base_storage`, `initializer`, `read_only`, and ownership/liveness-relevant state.
 
-#### Realism assessment
-
-This is realistic. The supporting evidence:
-
-- `ArrayBase` appears 67 times in `loopy/` and **zero** times in `test/`, `examples/`, or `doc/`. It is effectively an internal abstraction, so removing it from the inheritance chain is not a documented public break. The public names are `ArrayArg`, `GlobalArg`, `ConstantArg`, `ImageArg`, and `TemporaryVariable`, all of which are retained.
-- `GlobalArg` is *already* a function rather than a class, with the comment “Making this a function prevents incorrect use in `isinstance`.” That is the precedent this change generalizes.
-- The 67 `isinstance(x, ArrayBase)` sites all ask one question — “does this thing have array-ness?” — which becomes a single helper (`get_array(x) -> Array | None`, or a `HoldsArray` protocol). That is a mechanical, low-risk substitution.
-
 #### Payoff
 
 Two concrete simplifications fall out, both of which reduce the number of types rather than adding to them:
@@ -180,15 +176,11 @@ Two concrete simplifications fall out, both of which reduce the number of types 
 
 #### Downsides and required care
 
-1. **Two spellings coexist during the transition.** Forwarding properties (`ArrayArg.shape` → `self.array.shape`) are needed to keep roughly 163 `.shape` and 241 `dim_tags` sites alive, which temporarily violates the “one canonical spelling” rule. Mitigation: introduce the forwarders deprecated from day one, migrate core paths mechanically, and keep the forwarders only until the deferred transformation migration lands.
+1. **Two spellings coexist during the transition.** Forwarding properties (`ArrayArg.shape` → `self.array.shape`) are needed to keep roughly 163 `.shape` and 241 `dim_tags` sites alive, which temporarily violates the “one canonical spelling” rule.
 2. **`copy()` must split keyword arguments.** `arg.copy(shape=...)` is used in roughly 40 places in core plus more in transforms, and `shape` is no longer a field of `ArrayArg`. A compatibility `copy()` must route array-valued kwargs into `array` and role-valued kwargs into the role object. This is construction policy, but it lives in `copy()` rather than `__init__`, and it must round-trip correctly because `.copy(...)` may reconstruct through constructors.
 3. **`Taggable` becomes ambiguous.** `ArrayBase` and `KernelArgument` are both `Taggable` today, and `ArrayArg` inherits from both with one `tags` frozenset. Decision: tags live on the *role* object only. `Array` is a plain value, not a tagged entity. Two arrays that differ only in application tags then share one `Array`.
 4. **`Array` must not re-accumulate fields.** If `dtype`, `alignment`, `for_atomic`, and `offset` drift back into `Array`, it becomes `ArrayBase` under a new name and the refactor buys nothing. The rule is: `Array` is `(shape, layout)`; everything else is role.
 5. **Persistent-cache and pickle formats change.** Expected and unavoidable; equality and persistent hashing become structural over the nested value, which is simpler than today's field-by-field `__eq__`.
-
-#### Transition discriminator
-
-During the transition, `ArrayArg.array` may be `None`, meaning “legacy array, still described by `dim_tags`/`offset`/`order`”. `array is not None` is the new-style discriminator, and the pre-codegen invariant at the end of the project is that it is never `None`. Whether storage instances have been made explicit is a separate, kernel-level fact recorded in `KernelState`.
 
 ## Logical shape
 
@@ -217,14 +209,14 @@ becomes the named set equivalent of:
 [n, m] -> { [i0, i1] : 0 <= i0 < n and 0 <= i1 < m }
 ```
 
-A legacy tuple entry of `None` is an error; unconstrained dimensions must be expressed explicitly using a named universe set. A top-level legacy `shape=None` is not stored: entry points that explicitly support exact shape inference may translate it immediately to `auto`, and all other entry points reject it with a diagnostic requesting `auto` or an explicit named set. `dim_names` supplies dimension names during conversion and is otherwise subsumed by the named set.
+A legacy tuple entry of `None` is an error; unconstrained dimensions must be expressed explicitly using a named universe set. A top-level legacy `shape=None` is not stored: entry; all entry points reject it with a diagnostic requesting `auto` or an explicit named set. `dim_names` supplies dimension names during conversion and is otherwise subsumed by the named set.
 
 ### Shape conventions
 
 - Set dimensions are logical array axes.
-- Every logical axis has a unique non-null canonical name. An unnamed axis at zero-based position `i` receives the name `_lpy_s{i}`. `_lpy_` is a protected namespace, so no collision avoidance is needed. A new helper, `get_default_shape_axis_name(i)`, owns this spelling and lives alongside `get_access_map_storage_names`; the latter uses it rather than duplicating the format string.
+- Every logical axis has a unique non-null canonical name. An axis without a user-provided name (e.g. constructed via numpy shape) at zero-based position `i` receives the name `_lpy_s{i}`. `_lpy_` is a protected namespace, and these names are valid only relative to the set, so no collision avoidance is needed. A new helper, `get_default_shape_axis_name(i)`, owns this spelling and lives alongside `get_access_map_storage_names`; the latter uses it rather than duplicating the format string.
 - Set parameters are integer size parameters.
-- Externally visible shape parameters must correspond to integral, read-only `ValueArg`s.
+- Externally visible shape parameters must correspond to integral, read-only `ValueArg`s. (add to existing read-only check)
 - A zero-dimensional shape is a point `{ [] }`, representing a scalar array consistently with NumPy.
 - An empty set represents an array with no valid elements and is distinct from a scalar.
 - `auto` is a construction-time request for inference from the exact polyhedral union of accesses. Failure to complete exact inference is an error.
@@ -265,15 +257,11 @@ Shape stringification uses NumPy shape notation only for a **zero-based** box, f
 
 ### Shape equality and hashing
 
-Equality is semantic after named-space alignment: `a == b` iff the two sets are equal as sets, independent of parameter order or of how their constraints were spelled.
-
-Hashing uses a normalized representation: `coalesce → detect_equalities → remove_redundancies`, with parameters sorted by name. **This normalization is a heuristic, not a canonical form.** ISL offers no guarantee that two semantically equal sets normalize identically, so it is possible for `a == b` while `hash(a) != hash(b)`.
-
-Spot checks against `namedisl` in this tree show the normalization to be stronger than one might fear — `0<=i<n` versus `0<=i and i<=n-1`, `0<=i<5 or 5<=i<10` versus `0<=i<10`, `exists a: i=2a` versus `i mod 2 = 0`, and `0<=i<n and 0<=j<n and i<=j` versus `0<=i<=j<n` all normalize identically — but this must not be relied upon.
+Equality is semantic after named-space alignment: `a == b` iff the two sets are equal as sets, independent of parameter order or of how their constraints were spelled. Use `set_a == set_b` for equality testing, which is a reduced-cost equality predicate that may identify some cases of sets being mathematically equal as unequal. Native `namedisl` hashing matches this.
 
 The resulting invariant is therefore mandatory:
 
-> **No correctness decision may depend on hash-based identity of a shape or a layout.** A hash disagreement between equal values must only ever cause duplicated work or a cache miss, never a divergence in generated semantics.
+> **No correctness decision may depend on hash-based identity of a shape or a layout.** A hash disagreement between equal sets must only ever cause duplicated work or a cache miss, never a divergence in generated semantics.
 
 Consequences at the known consumers:
 
@@ -295,7 +283,7 @@ shape = union of all relevant logical access ranges
 
 Every relevant access must be represented successfully; Loopy must not silently omit an unanalyzable access from the inferred shape. An `auto` temporary with no accesses must be removed by an earlier dead-code path or diagnosed; it cannot survive as an unresolved array.
 
-If access ranges cannot be represented quasi-affinely, inference must fail with an actionable diagnostic. Bounding-box *shape* inference is not provided: it changes the logical validity set.
+If access ranges cannot be represented quasi-affinely, inference must fail with an actionable diagnostic. Bounding-box *shape* inference is not provided.
 
 ### Layout inference for `auto` temporaries
 
@@ -307,7 +295,7 @@ layout = make_c_layout over the bounding box of that union,
          with each axis origin taken from the box's lower bound
 ```
 
-This is the one place a bounding box legitimately appears, and it is sound: a bounding-box *layout* over-allocates and never under-allocates, and it does not widen the logical validity set, so out-of-bounds accesses to the holes of a triangular shape are still rejected by bounds checking. The distinction the design insists on is exactly this one — a bounding-box shape changes logical validity, a bounding-box layout changes only allocation.
+This is the one place a bounding box legitimately appears, and it is sound: a bounding-box *layout* over-allocates and never under-allocates, and it does not widen the logical validity set, so out-of-bounds accesses to the holes of a triangular shape are still rejected by bounds checking. The distinction the design insists on is exactly this one — a bounding-box shape changes logical validity, a bounding-box layout changes only allocation. If a rectangular layout is used that overapproximates the union of access ranges, a warning is issued.
 
 A user may override the inferred layout; `auto` shape and explicit layout is a legal combination.
 
@@ -317,7 +305,7 @@ A user may override the inferred layout; `auto` shape and explicit layout is a l
 instruction access range <= array shape
 ```
 
-Both sets must be aligned by parameter and logical-axis name. Containment is checked under the instruction domain and kernel assumptions. If required parameter alignment or containment cannot be established, the check fails conservatively with a diagnostic. Points inside the rectangular hull but outside a triangular, diamond, or disconnected shape are out of bounds.
+Containment is checked under the instruction domain and kernel assumptions. If containment cannot be established, the check fails conservatively with a diagnostic.
 
 ## Layout model
 
@@ -341,7 +329,7 @@ class LogicalAccess:
     index_exprs: constantdict[str, ArithmeticExpression]
 
     @cached_property
-    def index_map(self) -> namedisl.Map | None:
+    def _index_map(self) -> namedisl.Map | None:
         """Return the exact quasi-affine map from *domain* to logical indices.
 
         Return *None* if an index expression is not quasi-affine. Layouts that
@@ -351,11 +339,18 @@ class LogicalAccess:
         """
         ...
 
+    @property
+    def index_map(self) -> namedisl.Map | None:
+        """Return the exact quasi-affine map from *domain* to logical indices.
+        Makes use of :meth:`_index_map`, raises if that returns *None*.
+        """
+        ...
+
 class Layout(Protocol):
     """Shared behavior of immutable logical-to-physical layout values."""
 
     def map_expressions(self, mapper: ExpressionMapper) -> Self:
-        """Map the layout's Pymbolic expressions and named-ISL parameters."""
+        """Apply *mapper* to the layout's Pymbolic expressions and named-ISL parameters."""
         ...
 
     def depends_on(self) -> frozenset[str]:
@@ -391,6 +386,7 @@ class Layout(Protocol):
         """
         ...
 
+    # FIXME Is validation avoidable? Why is it possible to construct invalid layouts?
     def validate(self, logical_shape: namedisl.Set) -> None:
         """Check structural well-formedness relative to *logical_shape*.
 
