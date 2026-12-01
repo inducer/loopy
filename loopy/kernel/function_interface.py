@@ -452,9 +452,9 @@ class InKernelCallable(ABC):
                    clbl_inf_ctx: CallablesInferenceContext,
                ) -> tuple[InKernelCallable, CallablesInferenceContext]:
         """
-        :arg arg_id_to_type: a mapping from argument identifiers (integers for
+        :arg arg_id_to_dtype: a mapping from argument identifiers (integers for
             positional arguments) to :class:`loopy.types.LoopyType` instances.
-            Unspecified/unknown types are not represented in *arg_id_to_type*.
+            Unspecified/unknown types are not represented in *arg_id_to_dtype*.
 
             Return values are denoted by negative integers, with the first
             returned value identified as *-1*.
@@ -487,7 +487,7 @@ class InKernelCallable(ABC):
             positional arguments) to instances of
             :class:`~loopy.kernel.function_interface.ArrayArgDescriptor`
             or :class:`~loopy.kernel.function_interface.ValueArgDescriptor`.
-            Unspecified/unknown descriptors are not represented in *arg_id_to_type*.
+            Unspecified/unknown descriptors are not represented in *arg_id_to_descr*.
 
             Return values are denoted by negative integers, with the first
             returned value identified as *-1*.

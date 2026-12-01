@@ -73,9 +73,9 @@ def base_index_and_length(
     # copied and mildly adapted from
     # https://github.com/inducer/loopy/blob/eab7e4d3a4341229084de2d44a84bd9c60e3c611/loopy/kernel/tools.py#L454C1-L524C1
     """
-    :arg n_allowed_params_in_length: Simplifies the 'length'
-        argument so that only the first that many params
-        (in the domain of *set_*) occur.
+    :arg allowed_params_in_length: Simplifies the 'length'
+        argument so that only those params
+        (in the domain of *set_*) occur. 'None' means all.
     """
     if isinstance(set_, nisl.BasicSet):
         set_ = set_.as_set()
