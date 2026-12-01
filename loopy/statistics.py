@@ -1763,7 +1763,7 @@ def get_op_map(
 
     """Count the number of operations in a loopy kernel.
 
-    :arg knl: A :class:`loopy.LoopKernel` whose operations are to be counted.
+    :arg t_unit: A :class:`loopy.TranslationUnit` whose operations are to be counted.
 
     :arg count_redundant_work: Based on usage of hardware axes or other
         specifics, a kernel may perform work redundantly. This :class:`bool`
@@ -2133,7 +2133,7 @@ def get_synchronization_map(
     """Count the number of synchronization events each work-item encounters in
     a loopy kernel.
 
-    :arg knl: A :class:`loopy.LoopKernel` whose barriers are to be counted.
+    :arg t_unit: A :class:`loopy.TranslationUnit` whose barriers are to be counted.
 
     :arg subgroup_size: (currently unused) An :class:`int`, :class:`str`
         ``"guess"``, or *None* that specifies the sub-group size. An OpenCL
