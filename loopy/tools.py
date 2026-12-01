@@ -884,9 +884,9 @@ def t_unit_to_python(
             return_preamble_and_body_separately: bool = False
         ) -> tuple[str, str] | str:
     """"
-    Returns a :class:`str` of a python code that instantiates *kernel*.
+    Returns a :class:`str` of a python code that instantiates *t_unit*.
 
-    :arg kernel: An instance of :class:`loopy.LoopKernel`
+    :arg t_unit: An instance of :class:`loopy.TranslationUnit`
     :arg var_name: A :class:`str` of the kernel variable name in the generated
         python script.
     :arg return_preamble_and_body_separately: A :class:`bool`.

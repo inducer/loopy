@@ -560,7 +560,7 @@ def rename_callable(
             existing_ok=False
         ) -> TranslationUnit:
     """
-    :arg program: An instance of :class:`loopy.TranslationUnit`
+    :arg t_unit: An instance of :class:`loopy.TranslationUnit`
     :arg old_name: The callable to be renamed
     :arg new_name: New name for the callable to be renamed
     :arg existing_ok: An instance of :class:`bool`
