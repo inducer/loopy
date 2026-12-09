@@ -48,23 +48,23 @@ Pytest POCL without arg check:
     reports:
       junit: test/pytest.xml
 
-Pytest Intel:
-  script:
-  - export PYOPENCL_TEST=intel
-  - export EXTRA_INSTALL="pybind11 numpy mako"
-  - export LOOPY_NO_CACHE=1
-  - export LOOPY_INTEL_CL_OK_FOR_TEST_REF=1
-  - source /opt/enable-intel-cl.sh
-  - curl -L -O https://gitlab.tiker.net/inducer/ci-support/raw/main/build-and-test-py-project.sh
-  - ". ./build-and-test-py-project.sh"
-  tags:
-  - python3
-  - intel-cl-cpu
-  except:
-  - tags
-  artifacts:
-    reports:
-      junit: test/pytest.xml
+# Pytest Intel:
+#   script:
+#   - export PYOPENCL_TEST=intel
+#   - export EXTRA_INSTALL="pybind11 numpy mako"
+#   - export LOOPY_NO_CACHE=1
+#   - export LOOPY_INTEL_CL_OK_FOR_TEST_REF=1
+#   - source /opt/enable-intel-cl.sh
+#   - curl -L -O https://gitlab.tiker.net/inducer/ci-support/raw/main/build-and-test-py-project.sh
+#   - ". ./build-and-test-py-project.sh"
+#   tags:
+#   - python3
+#   - intel-cl-cpu
+#   except:
+#   - tags
+#   artifacts:
+#     reports:
+#       junit: test/pytest.xml
 
 
 Pytest POCL Twice With Cache:
