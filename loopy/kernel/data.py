@@ -525,7 +525,7 @@ class ArrayArg(ArrayBase, KernelArgument):
 # Making this a function prevents incorrect use in isinstance.
 # Note: This is *not* deprecated, as it is super-common and
 # incrementally more convenient to use than ArrayArg directly.
-def GlobalArg(*args, **kwargs) -> ArrayArg:  # ruff:ignore[invalid-function-name]
+def GlobalArg(*args, **kwargs) -> ArrayArg:  # ruff:ignore[non-lowercase-function-name]
     address_space = kwargs.pop("address_space", None)
     if address_space is not None:
         raise TypeError("may not pass 'address_space' to GlobalArg")

@@ -86,11 +86,6 @@ def base_index_and_length(
     upper_bound_pw_aff = set_.dim_max(iname, cache=cache)
 
     from loopy.diagnostic import StaticValueFindingError
-    from loopy.isl_helpers import (
-        static_max_of_pw_aff,
-        static_min_of_pw_aff,
-        static_value_of_pw_aff,
-    )
     from loopy.symbolic import pw_aff_to_expr
 
     # {{{ first: try to find static lower bound value

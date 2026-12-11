@@ -107,7 +107,7 @@ class LoopyKeyBuilder(KeyBuilderBase):
         else:
             super().update_for_Map(key_hash, key)
 
-    def update_for_BasicMap(self, key_hash: Hash, key: isl.BasicMap | nisl.BasicMap):  # ruff:ignore[invalid-function-name]
+    def update_for_BasicMap(self, key_hash: Hash, key: isl.BasicMap | nisl.BasicMap):  # ruff:ignore[non-lowercase-function-name]
         if isinstance(key, nisl.BasicMap):
             self._update_for_isl_obj(key_hash, key.as_isl())
         elif isinstance(key, isl.BasicMap):
@@ -115,7 +115,7 @@ class LoopyKeyBuilder(KeyBuilderBase):
         else:
             raise TypeError("called on a non-isl type")
 
-    def update_for_Set(self, key_hash: Hash, key: isl.Set | nisl.Set):  # ruff:ignore[invalid-function-name]
+    def update_for_Set(self, key_hash: Hash, key: isl.Set | nisl.Set):  # ruff:ignore[non-lowercase-function-name]
         if isinstance(key, nisl.Set):
             self._update_for_isl_obj(key_hash, key.as_isl())
         elif isinstance(key, isl.Set):
@@ -123,7 +123,7 @@ class LoopyKeyBuilder(KeyBuilderBase):
         else:
             raise TypeError("called on a non-isl type")
 
-    def update_for_BasicSet(self, key_hash: Hash, key: isl.BasicSet | nisl.BasicSet):  # ruff:ignore[invalid-function-name]
+    def update_for_BasicSet(self, key_hash: Hash, key: isl.BasicSet | nisl.BasicSet):  # ruff:ignore[non-lowercase-function-name]
         if isinstance(key, nisl.BasicSet):
             self._update_for_isl_obj(key_hash, key.as_isl())
         elif isinstance(key, isl.BasicSet):
@@ -582,7 +582,7 @@ class LazilyUnpicklingListWithEqAndPersistentHashing(LazilyUnpicklingList[V]):
 
 # {{{ optional object
 
-class _no_value:  # ruff:ignore[invalid-class-name]
+class _no_value:  # ruff:ignore[non-camel-case-class-name]
     pass
 
 
