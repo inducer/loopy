@@ -2646,10 +2646,8 @@ def condition_to_set(
     Returns an instance of :class:`islpy.Set` if *expr* can be expressed as an
     :class:`nisl.Set` on *space*, if not then returns *None*.
     """
-    from loopy.symbolic import get_dependencies
     if get_dependencies(expr) <= vars_to_pw_aff.keys():
         try:
-            from loopy.symbolic import isl_set_from_expr
             return isl_set_from_expr(vars_to_pw_aff, expr)
         except ExpressionToAffineConversionError:
             # non-affine condition: can't do much

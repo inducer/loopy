@@ -838,7 +838,7 @@ class MultiAssignmentBase(InstructionBase):
 
 # {{{ instruction: assignment
 
-class _not_provided:  # ruff:ignore[invalid-class-name]
+class _not_provided:  # ruff:ignore[non-camel-case-class-name]
     pass
 
 

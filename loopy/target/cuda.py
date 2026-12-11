@@ -61,7 +61,7 @@ if TYPE_CHECKING:
 
 # {{{ vector types
 
-class vec:  # ruff:ignore[invalid-class-name]
+class vec:  # ruff:ignore[non-camel-case-class-name]
     pass
 
 

@@ -94,15 +94,15 @@ class LoopyIndexError(LoopyError):
     pass
 
 
-class CannotBranchDomainTree(LoopyError):  # ruff:ignore[error-suffix-on-exception-name]
+class CannotBranchDomainTree(LoopyError):  # ruff:ignore[exception-class-without-error-suffix]
     pass
 
 
-class TypeInferenceFailure(LoopyError):  # ruff:ignore[error-suffix-on-exception-name]
+class TypeInferenceFailure(LoopyError):  # ruff:ignore[exception-class-without-error-suffix]
     pass
 
 
-class AutomaticTestFailure(LoopyError):  # ruff:ignore[error-suffix-on-exception-name]
+class AutomaticTestFailure(LoopyError):  # ruff:ignore[exception-class-without-error-suffix]
     pass
 
 
@@ -146,11 +146,11 @@ class ExpressionToAffineConversionError(LoopyError):
     pass
 
 
-class VariableAccessNotOrdered(LoopyError):  # ruff:ignore[error-suffix-on-exception-name]
+class VariableAccessNotOrdered(LoopyError):  # ruff:ignore[exception-class-without-error-suffix]
     pass
 
 
-class DependencyCycleFound(LoopyError):  # ruff:ignore[error-suffix-on-exception-name]
+class DependencyCycleFound(LoopyError):  # ruff:ignore[exception-class-without-error-suffix]
     pass
 
 

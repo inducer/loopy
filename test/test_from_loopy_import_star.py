@@ -1,1 +1,1 @@
-from loopy import *  # ruff:ignore[undefined-local-with-import-star]
+from loopy import *  # ruff:ignore[star-import]

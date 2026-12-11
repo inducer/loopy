@@ -111,28 +111,28 @@ extend-ignore = [
     "C90",  # McCabe complexity
     "missing-whitespace-around-arithmetic-operator",
     "module-import-not-at-top-of-file",
-    "camelcase-imported-as-acronym",
+    "camel-case-imported-as-acronym",
     "collapsible-if",
     "non-empty-init-module",
     "type-check-without-type-error",
     "try-consider-else",
-    "pytest-parameter-with-default-argument",
+    "pytest-parameter-with-default-value",
 
     # FIXME
     "printf-string-formatting", # .format instead of %s
-    "blind-except",
+    "catch-exception-or-base-exception",
 ]
 
 [tool.ruff.lint.per-file-ignores]
 "test/test_loopy.py" = ["function-uses-loop-variable"]
 "proto-tests/*.py" = ["B"]
 "contrib/**/*.py" = ["missing-required-import"]
-"doc/conf.py" = ["missing-required-import", "exec-builtin"]
+"doc/conf.py" = ["missing-required-import", "exec"]
 "*.ipynb" = ["missing-required-import"]
 "examples/**/*.py" = ["missing-required-import"]
-"proto-tests/**/*.py" = ["missing-required-import", "exec-builtin"]
+"proto-tests/**/*.py" = ["missing-required-import", "exec"]
 "test/**/*.py" = ["missing-required-import"]
-"test/test_*.py" = ["exec-builtin"]
+"test/test_*.py" = ["exec"]
 
 [tool.ruff.lint.flake8-quotes]
 docstring-quotes = "double"

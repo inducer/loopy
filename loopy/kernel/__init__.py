@@ -211,7 +211,7 @@ class LoopKernel(Taggable):
     were applied to the kernel. These are stored so that they may be repeated
     on expressions the user specifies later.
     """
-    index_dtype: NumpyType = NumpyType(np.dtype(np.int32))  # ruff:ignore[function-call-in-dataclass-default-argument]
+    index_dtype: NumpyType = NumpyType(np.dtype(np.int32))  # ruff:ignore[function-call-in-dataclass-field-default]
     silenced_warnings: frozenset[str] = frozenset()
 
     # FIXME Yuck, this should go.
