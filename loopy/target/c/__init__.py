@@ -1123,8 +1123,9 @@ class CFamilyASTBuilder(ASTBuilderBase[Generable]):
 
                     if tv.initializer is not None:
                         assert tv.read_only
-                        decl = Initializer(decl, generate_array_literal(
-                            codegen_state, tv, tv.initializer))
+                        decl = Initializer(
+                            self.wrap_temporary_constant(decl),
+                            generate_array_literal(codegen_state, tv, tv.initializer))
 
                     temp_decls.append(decl)
 
@@ -1184,6 +1185,11 @@ class CFamilyASTBuilder(ASTBuilderBase[Generable]):
     def wrap_global_constant(self, decl: Declarator) -> Declarator:
         from cgen import Static
         return Static(decl)
+
+    def wrap_temporary_constant(self, decl: Declarator) -> Declarator:
+        """Wrap the declaration of a read-only temporary that has an initializer
+        and is declared in the function body."""
+        return decl
 
     def get_value_arg_declarator(
             self, name: str, dtype: LoopyType, is_written: bool) -> Declarator:
@@ -1603,6 +1609,13 @@ class CASTBuilder(CFamilyASTBuilder):
     def preamble_generators(self):
         return (
                 [*super().preamble_generators(), c99_preamble_generator])
+
+    @override
+    def wrap_temporary_constant(self, decl: Declarator) -> Declarator:
+        # Static storage lets the compiler keep the initializer in read-only
+        # data instead of copying it onto the stack at each call.
+        from cgen import Static
+        return Static(Const(decl))
 
 # }}}
 

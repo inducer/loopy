@@ -292,6 +292,30 @@ def test_c_execution_with_global_temporaries():
     assert np.allclose(knl(a=np.zeros(10, dtype=np.int32))[1], np.arange(10))
 
 
+def test_c_execution_with_private_constant_temporaries():
+    # ensure that an initialized read-only private temporary is declared
+    # static const, so that it is not copied onto the stack at each call
+
+    from loopy.target.c import ExecutableCTarget
+    n = 10
+
+    knl = lp.make_kernel("{[i]: 0 <= i < n}",
+        """
+            a[i] = b[i]
+        """,
+        [lp.GlobalArg("a", shape=(n,), dtype=np.int32),
+         lp.TemporaryVariable("b", shape=(n,),
+                              initializer=np.arange(n, dtype=np.int32),
+                              dtype=np.int32,
+                              read_only=True,
+                              address_space=lp.AddressSpace.PRIVATE)],
+        target=ExecutableCTarget())
+
+    knl = lp.fix_parameters(knl, n=n)
+    assert ("static int32_t const b[%d]" % n) in lp.generate_code_v2(knl).device_code()
+    assert np.allclose(knl(a=np.zeros(10, dtype=np.int32))[1], np.arange(10))
+
+
 def test_missing_compilers():
     from codepy.toolchain import GCCToolchain
 
