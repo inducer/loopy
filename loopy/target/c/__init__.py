@@ -405,8 +405,12 @@ class FunctionDeclarationWrapper(NestedDeclarator):
 
 # {{{ array literals
 
-def generate_linearized_array(array, value):
+def generate_linearized_array(
+            array: ArrayBase,
+            value: np.ndarray[Any, Any]
+        ):
     from pytools import product
+    assert isinstance(array.shape, tuple)
     size = product(shape_ax for shape_ax in array.shape)
 
     if not isinstance(size, int):
@@ -416,9 +420,11 @@ def generate_linearized_array(array, value):
 
     strides = []
 
+    assert array.dtype is not None
     data = np.zeros(size, array.dtype.numpy_dtype)
 
     from loopy.kernel.array import FixedStrideArrayDimTag
+    assert array.dim_tags is not None
     for i, dim_tag in enumerate(array.dim_tags):
         if isinstance(dim_tag, FixedStrideArrayDimTag):
 
@@ -444,7 +450,11 @@ def generate_linearized_array(array, value):
     return data
 
 
-def generate_array_literal(codegen_state, array, value):
+def generate_array_literal(
+            codegen_state: CodeGenerationState,
+            array: ArrayBase,
+            value: np.ndarray[Any, Any]
+        ):
     data = generate_linearized_array(array, value)
 
     ecm = codegen_state.expression_to_code_mapper
@@ -1125,7 +1135,8 @@ class CFamilyASTBuilder(ASTBuilderBase[Generable]):
                         assert tv.read_only
                         decl = Initializer(
                             self.wrap_temporary_constant(decl),
-                            generate_array_literal(codegen_state, tv, tv.initializer))
+                            str(generate_array_literal(
+                                codegen_state, tv, tv.initializer)))
 
                     temp_decls.append(decl)
 
