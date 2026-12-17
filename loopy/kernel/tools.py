@@ -1241,11 +1241,11 @@ def get_visual_iname_order_embedding(kernel):
 
     def update_embedding(inames):
         embedding.update(
-            {iname: (len(embedding), iname) for iname in inames})
+            {iname: (len(embedding), iname) for iname in sorted(inames)})
 
     iname_trie.descend(update_embedding)
 
-    for iname in ilp_inames:
+    for iname in sorted(ilp_inames):
         # Nest ilp_inames innermost, so they don't interrupt visual order.
         embedding[iname] = (len(embedding), iname)
 

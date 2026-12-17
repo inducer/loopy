@@ -3746,6 +3746,31 @@ def test_floor_div_modulo_with_uint_index():
     lp.generate_code_v2(knl).device_code()
 
 
+def test_kernel_printing_is_independent_of_hash_seed():
+    # The order of inames in the printed loop nests must not depend on set
+    # iteration order.
+    import os
+    import subprocess
+    import sys
+    script = """
+import loopy as lp
+knl = lp.make_kernel(
+    "{[i, j, k, l, m, n]: 0 <= i, j, k, l, m, n < 10}",
+    \"\"\"
+    a[i, j, k, l] = 1
+    b[i, j, k, l, m, n] = a[i, j, k, l]
+    \"\"\")
+print(knl)
+"""
+    outputs = {
+        subprocess.run(
+            [sys.executable, "-c", script],
+            env={**os.environ, "PYTHONHASHSEED": str(seed)},
+            capture_output=True, text=True, check=True).stdout
+        for seed in range(8)}
+    assert len(outputs) == 1
+
+
 if __name__ == "__main__":
     import sys
     if len(sys.argv) > 1:
