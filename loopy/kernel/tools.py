@@ -1216,7 +1216,9 @@ class SetTrie:
             self.all_items.update(key - common)
 
 
-def get_visual_iname_order_embedding(kernel):
+def get_visual_iname_order_embedding(
+        kernel: LoopKernel,
+        ) -> dict[InameStr, tuple[int, InameStr]]:
     """
     Return :class:`dict` `embedding` mapping inames to a totally ordered set of
     values, such that `embedding[iname1] < embedding[iname2]` when `iname2`
@@ -1237,9 +1239,9 @@ def get_visual_iname_order_embedding(kernel):
             if iname not in ilp_inames}
         iname_trie.add_or_update(within_inames)
 
-    embedding = {}
+    embedding: dict[InameStr, tuple[int, InameStr]] = {}
 
-    def update_embedding(inames):
+    def update_embedding(inames: Collection[InameStr]) -> None:
         embedding.update(
             {iname: (len(embedding), iname) for iname in sorted(inames)})
 
