@@ -1172,7 +1172,7 @@ class LoopKernel(Taggable):
                 "consistent iname nesting order. This is a possible indication "
                 "that the kernel may not schedule successfully, but for now "
                 "it only impacts printing of the kernel.")
-            embedding = {iname: iname for iname in self.all_inames()}
+            embedding = {iname: iname for iname in sorted(self.all_inames())}
 
         return embedding
 
