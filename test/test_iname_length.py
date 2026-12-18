@@ -224,6 +224,20 @@ def test_unroll_with_negative_parameter():
     np.testing.assert_array_equal(y, [sum(range(-3, i-3)) for i in range(4)])
 
 
+@pytest.mark.parametrize(("target", "pragma"), [
+    (lp.CTarget(), "#pragma unroll 4"),
+    (lp.CWithGNULibcTarget(), "#pragma GCC unroll 4")])
+def test_c_unroll_hint(target, pragma):
+    knl = lp.make_kernel(
+        "{[i]: 0<=i<16}",
+        "y[i] = 2*y[i]",
+        [lp.GlobalArg("y", np.float64, shape=(16,))],
+        target=target,
+        lang_version=(2018, 2))
+    knl = lp.tag_inames(knl, {"i": "unr_hint.4"})
+    assert pragma in lp.generate_code_v2(knl).device_code()
+
+
 if __name__ == "__main__":
     pytest.main([__file__])
 
