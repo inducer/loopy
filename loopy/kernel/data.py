@@ -40,7 +40,7 @@ import numpy as np
 from typing_extensions import override
 
 from pytools import ImmutableRecord
-from pytools.tag import Tag, Taggable, TagT, UniqueTag as UniqueTagBase
+from pytools.tag import Tag, Taggable, TagT, UniqueTag as UniqueTagBase, tag_dataclass
 
 from loopy.diagnostic import LoopyError
 from loopy.kernel.array import ArrayBase, ArrayDimImplementationTag
@@ -86,6 +86,8 @@ __doc__ = """
 .. autoclass:: VectorizeTag
 
 .. autoclass:: UnrollTag
+
+.. autoclass:: UnrollByLengthTag
 
 .. autoclass:: Iname
 """
@@ -266,6 +268,23 @@ class VectorizeTag(UniqueInameTag, HardwareConcurrentTag):
     @override
     def __str__(self):
         return "vec"
+
+
+@tag_dataclass
+class UnrollByLengthTag(Tag):
+    """Unroll *iname* by emitting a copy of the tagged loop for each
+    possible length of *iname*. In a nest *i, q, j* where the bounds of *j*
+    depend on *i*, select the length before entering *q* with::
+
+        knl = lp.tag_inames(knl, {"q": lp.UnrollByLengthTag("j")})
+
+    The tagged loop may be *iname* itself. This hint applies to a scheduled
+    sequential loop with consecutive iterations, a constant upper bound on
+    its length and bounds available at the tagged loop. Otherwise the loop
+    keeps its usual implementation.
+    """
+
+    iname: str
 
 
 class UnrollTag(InameImplementationTag):
