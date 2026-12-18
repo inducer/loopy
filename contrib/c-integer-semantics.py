@@ -76,7 +76,7 @@ LOOPY_CALL_WITH_INTEGER_TYPES(LOOPY_DEFINE_MOD)
 
 
 def main():
-    with open("int-experiments.c", "w") as outf:
+    with open("int-experiments.c", "w", encoding="utf-8") as outf:
         outf.write(C_SRC)
 
     subprocess.run(["gcc", "-Wall", "-shared", "int-experiments.c",

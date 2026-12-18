@@ -276,14 +276,14 @@ def build_ispc_shared_lib(
     for name, contents in ispc_sources:
         ispc_source_names.append(name)
 
-        with open(join(cwd, name), "w") as srcf:
+        with open(join(cwd, name), "w", encoding="utf-8") as srcf:
             srcf.write(contents)
 
     cxx_source_names = []
     for name, contents in cxx_sources:
         cxx_source_names.append(name)
 
-        with open(join(cwd, name), "w") as srcf:
+        with open(join(cwd, name), "w", encoding="utf-8") as srcf:
             srcf.write(contents)
 
     from subprocess import check_call
