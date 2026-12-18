@@ -272,7 +272,7 @@ code_gen_cache: WriteOncePersistentDict[
     TranslationUnit,
     CodeGenerationResult[Any]
 ] = WriteOncePersistentDict(
-         "loopy-code-gen-cache-v3-"+DATA_MODEL_VERSION,
+         "loopy-code-gen-cache-v4-"+DATA_MODEL_VERSION,
          key_builder=LoopyKeyBuilder(),
          safe_sync=False)
 
@@ -577,7 +577,9 @@ def generate_code_v2(t_unit: TranslationUnit) -> CodeGenerationResult[Any]:
             host_programs[func_id] = cgr.host_program
         else:
             assert len(cgr.device_programs) == 1
-            callee_fdecls.append(cgr.device_programs[0].ast.fdecl)
+            declaration = cgr.device_programs[0].declaration_ast
+            assert declaration is not None
+            callee_fdecls.append(declaration)
 
         device_programs.extend(cgr.device_programs)
         device_preambles.extend(cgr.device_preambles)
