@@ -725,7 +725,7 @@ class ExecutionWrapperGeneratorBase(ABC):
             if options.write_wrapper is True:
                 print(output)
             else:
-                with open(options.write_wrapper, "w") as outf:
+                with open(options.write_wrapper, "w", encoding="utf-8") as outf:
                     outf.write(output)
 
         return gen.get_picklable_function()

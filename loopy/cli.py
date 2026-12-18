@@ -102,7 +102,7 @@ def main():
                 ".py": "loopy",
                 ".loopy": "loopy",
                 }.get(ext)
-        with open(args.infile) as infile_fd:
+        with open(args.infile, encoding="utf-8") as infile_fd:
             infile_content = infile_fd.read()
 
     if args.lang is not None:
@@ -130,15 +130,15 @@ def main():
         data_dic["np"] = np
 
         if args.occa_defines:
-            with open(args.occa_defines) as defines_fd:
+            with open(args.occa_defines, encoding="utf-8") as defines_fd:
                 occa_define_code = defines_to_python_code(defines_fd.read())
             exec(compile(occa_define_code, args.occa_defines, "exec"), data_dic)
 
-        with open(args.infile) as infile_fd:
+        with open(args.infile, encoding="utf-8") as infile_fd:
             exec(compile(infile_content, args.infile, "exec"), data_dic)
 
         if args.transform:
-            with open(args.transform) as xform_fd:
+            with open(args.transform, encoding="utf-8") as xform_fd:
                 exec(compile(xform_fd.read(),
                     args.transform, "exec"), data_dic)
 
@@ -172,5 +172,5 @@ def main():
     if outfile == "-":
         sys.stdout.write(code)
     else:
-        with open(outfile, "w") as outfile_fd:
+        with open(outfile, "w", encoding="utf-8") as outfile_fd:
             outfile_fd.write(code)

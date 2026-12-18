@@ -520,7 +520,8 @@ class CExecutor(ExecutorBase):
             if t_unit[self.entrypoint].options.write_code is True:
                 print(output)
             else:
-                with open(t_unit[self.entrypoint].options.write_code, "w") as outf:
+                with open(t_unit[self.entrypoint].options.write_code,
+                        "w", encoding="utf-8") as outf:
                     outf.write(output)
 
         if t_unit[self.entrypoint].options.edit_code:

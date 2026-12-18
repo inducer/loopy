@@ -626,7 +626,7 @@ def show_dependency_graph(*args, **kwargs):
     dot_file_name = "loopy.dot"
 
     from os.path import join
-    with open(join(temp_dir, dot_file_name), "w") as dotf:
+    with open(join(temp_dir, dot_file_name), "w", encoding="utf-8") as dotf:
         dotf.write(dot)
 
     svg_file_name = "loopy.svg"
