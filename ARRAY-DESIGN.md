@@ -110,8 +110,6 @@ Ownership says who creates and releases the physical storage object. Array argum
 
 A reuse epoch distinguishes logically different sequential values that may share one physical instance. Its **epoch key** participates in logical identity but is deliberately omitted from physical allocation identity. Reuse is legal only when schedule-aware liveness analysis establishes that the epochs' live ranges do not overlap. Generated-subkernel persistence and allocation/release points are derived from liveness, storage kind, instance scope, and ownership rather than stored as coarse layout metadata.
 
-FIXME: Why is this here?
-
 ### Physical extent
 
 The number of terminal storage elements available within one storage instance. It is **always declared or structurally derived, never inferred by ranging an address expression** (see “Physical extent and allocation”). It is not the number of instances.
