@@ -114,6 +114,73 @@ def get_slab_decomposition(
 
 # {{{ unrolled loops
 
+def generate_unroll_by_length(
+        codegen_state: CodeGenerationState,
+        sched_index: int,
+        iname: InameStr,
+) -> CodeGenerationResult[Any] | None:
+    from loopy.codegen.bounds import get_usable_inames_for_conditional
+    from loopy.codegen.control import generate_code_for_sched_index
+    from loopy.codegen.result import wrap_in_if
+    from loopy.kernel.data import InameImplementationTag
+    from loopy.schedule import EnterLoop, gather_schedule_block
+    from loopy.symbolic import set_to_cond_expr
+
+    kernel = codegen_state.kernel
+    assert kernel.linearization is not None
+    block, _ = gather_schedule_block(kernel.linearization, sched_index)
+    if (not codegen_state.is_generating_device_code
+            or EnterLoop(iname) not in block
+            or kernel.iname_tags_of_type(iname, InameImplementationTag)):
+        return None
+
+    # The implemented domain supplies the bounds on enclosing loops, even
+    # when they are parameters of a separate domain for the inner loop.
+    usable = get_usable_inames_for_conditional(
+            kernel, sched_index, codegen_state.codegen_cache_manager)
+    context = codegen_state.implemented_domain
+    domain = kernel.get_inames_domain(iname) & context
+    outer = domain.space.set_names - {iname}
+    # A temporary used as a parameter may be assigned inside the block.
+    if (not outer <= usable or domain.is_empty()
+            or domain.space.param_names & kernel.temporary_variables.keys()):
+        return None
+
+    domain = domain.move_dims(outer, DimType.param)
+    if not domain.is_bounded():
+        return None
+
+    first = domain.dim_min(iname)
+    last = domain.dim_max(iname)
+    index = domain.var_pw_affs[iname]
+    if not domain.equals(index.where(">=", first) & index.where("<=", last)):
+        return None
+
+    length = last - first + 1
+    longest = length.as_isl().max_val()
+    if not longest.is_int():
+        return None
+
+    first = first.move_dims(outer, DimType.in_)
+    length = length.move_dims(outer, DimType.in_)
+    result = []
+    # Include the complement so that initialization and stores around an
+    # empty inner loop still run.
+    for n in range(longest.to_python()+1):
+        case = length.where("==", n) if n else context - length.aggregate_domain()
+        if case.is_empty():
+            continue
+
+        bounds = codegen_state.unroll_bounds.set(iname, (first, n))
+        branch = codegen_state.intersect(case).copy(unroll_bounds=bounds)
+        inner = generate_code_for_sched_index(branch, sched_index)
+        assert inner is not None
+        conditions = [] if context <= case else [set_to_cond_expr(case.gist(context))]
+        result.append(wrap_in_if(codegen_state, conditions, inner))
+
+    return merge_codegen_results(codegen_state, result)
+
+
 def generate_unroll_loop(
     codegen_state: CodeGenerationState,
     sched_index: int
@@ -147,11 +214,17 @@ def generate_unroll_loop(
     except Exception as e:
         raise type(e)("while finding lower bound of '%s': " % iname) from None
 
-    result = []
+    return unroll_loop_body(codegen_state, sched_index, iname,
+                            lower_bound_aff.as_pw_aff(), length)
 
+
+def unroll_loop_body(
+        codegen_state: CodeGenerationState, sched_index: int,
+        iname: InameStr, first: nisl.PwAff, length: int,
+) -> CodeGenerationResult[Any]:
+    result = []
     for i in range(length):
-        idx_aff = lower_bound_aff + i
-        new_codegen_state = codegen_state.fix(iname, idx_aff.as_pw_aff())
+        new_codegen_state = codegen_state.fix(iname, first + i)
         result.append(
                 build_loop_nest(new_codegen_state, sched_index+1))
 

@@ -108,6 +108,7 @@ def generate_code_for_sched_index(
             InameImplementationTag,
             InOrderSequentialSequentialTag,
             LoopedIlpTag,
+            UnrollByLengthTag,
             UnrolledIlpTag,
             UnrollHintTag,
             UnrollTag,
@@ -120,9 +121,25 @@ def generate_code_for_sched_index(
 
         from loopy.codegen.loop import (
             generate_sequential_loop_dim_code,
+            generate_unroll_by_length,
             generate_unroll_loop,
             generate_vectorize_loop,
+            unroll_loop_body,
         )
+
+        # Re-enter this schedule item with one more length fixed per branch.
+        targets = kernel.iname_tags_of_type(sched_item.iname, UnrollByLengthTag)
+        for iname in sorted(tag.iname for tag in targets):
+            if iname in codegen_state.unroll_bounds:
+                continue
+            result = generate_unroll_by_length(codegen_state, sched_index, iname)
+            if result is not None:
+                return result
+
+        if sched_item.iname in codegen_state.unroll_bounds:
+            first, length = codegen_state.unroll_bounds[sched_item.iname]
+            return unroll_loop_body(codegen_state, sched_index, sched_item.iname,
+                                    first, length)
 
         if filter_iname_tags_by_type(tags, (UnrollTag, UnrolledIlpTag)):
             func = generate_unroll_loop
