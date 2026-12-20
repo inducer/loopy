@@ -37,8 +37,7 @@ from loopy.diagnostic import LoopyError, LoopyTypeError
 from loopy.kernel.array import ArrayBase, FixedStrideArrayDimTag, VectorArrayDimTag
 from loopy.kernel.data import (
     AddressSpace,
-    ConstantArg,
-    ImageArg,
+    ArrayArg,
     KernelArgument,
     TemporaryVariable,
 )
@@ -757,8 +756,8 @@ class OpenCLCASTBuilder(CFamilyASTBuilder):
         return fdecl
 
     def generate_top_of_body(self, codegen_state):
-        from loopy.kernel.data import ImageArg
-        if any(isinstance(arg, ImageArg) for arg in codegen_state.kernel.args):
+        from loopy.kernel.data import is_image_arg
+        if any(is_image_arg(arg) for arg in codegen_state.kernel.args):
             from cgen import Const, Initializer, Value
             return [
                     Initializer(Const(Value("sampler_t", "loopy_sampler")),
@@ -843,7 +842,7 @@ class OpenCLCASTBuilder(CFamilyASTBuilder):
         return POD(self, dtype, ary.name)
 
     @override
-    def get_constant_arg_declarator(self, arg: ConstantArg) -> Declarator:
+    def get_constant_arg_declarator(self, arg: ArrayArg) -> Declarator:
         from cgen import RestrictPointer
         from cgen.opencl import CLConstant
 
@@ -853,7 +852,7 @@ class OpenCLCASTBuilder(CFamilyASTBuilder):
 
     @override
     def get_image_arg_declarator(
-            self, arg: ImageArg, is_written: bool) -> Declarator:
+            self, arg: ArrayArg, is_written: bool) -> Declarator:
         from cgen.opencl import CLImage
 
         mode: Literal["r", "w"] = "w" if is_written else "r"
@@ -951,23 +950,15 @@ class OpenCLCASTBuilder(CFamilyASTBuilder):
                 else:
                     raise AssertionError()
 
+                from loopy.kernel.array import storage_address_space
                 from loopy.kernel.data import ArrayArg, TemporaryVariable
-                if (
-                        isinstance(lhs_var, ArrayArg)
-                        and
-                        lhs_var.address_space == AddressSpace.GLOBAL):
+                lhs_aspace = (storage_address_space(lhs_var)
+                              if isinstance(lhs_var, (ArrayArg, TemporaryVariable))
+                              else None)
+                if lhs_aspace == AddressSpace.GLOBAL:
                     var_kind = "__global"
-                elif (
-                        isinstance(lhs_var, ArrayArg)
-                        and
-                        lhs_var.address_space == AddressSpace.LOCAL) or (
-                        isinstance(lhs_var, TemporaryVariable)
-                        and lhs_var.address_space == AddressSpace.LOCAL):
+                elif lhs_aspace == AddressSpace.LOCAL:
                     var_kind = "__local"
-                elif (
-                        isinstance(lhs_var, TemporaryVariable)
-                        and lhs_var.address_space == AddressSpace.GLOBAL):
-                    var_kind = "__global"
                 else:
                     raise LoopyError("unexpected kind of variable '%s' in "
                             "atomic operation: '%s'"
@@ -1016,12 +1007,14 @@ class VolatileMemExpressionToOpenCLCExpressionMapper(
     def make_subscript(self, array, base_expr, subscript):
         registry = self.codegen_state.ast_builder.target.get_dtype_registry()
 
+        from loopy.kernel.array import storage_address_space
         from loopy.kernel.data import AddressSpace
-        if array.address_space == AddressSpace.GLOBAL:
+        address_space = storage_address_space(array)
+        if address_space == AddressSpace.GLOBAL:
             aspace = "__global "
-        elif array.address_space == AddressSpace.LOCAL:
+        elif address_space == AddressSpace.LOCAL:
             aspace = "__local "
-        elif array.address_space == AddressSpace.PRIVATE:
+        elif address_space == AddressSpace.PRIVATE:
             aspace = ""
         else:
             raise ValueError("unexpected value of address space")

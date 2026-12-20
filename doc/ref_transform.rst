@@ -42,6 +42,8 @@ Influencing data access
 
 .. autofunction:: change_arg_to_image
 
+.. autofunction:: set_array_layout
+
 .. autofunction:: tag_array_axes
 
 .. autofunction:: remove_unused_arguments
@@ -49,6 +51,8 @@ Influencing data access
 .. autofunction:: set_array_axis_names
 
 .. automodule:: loopy.transform.privatize
+
+.. automodule:: loopy.transform.storage_instances
 
 .. autofunction:: allocate_temporaries_for_base_storage
 

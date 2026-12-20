@@ -51,20 +51,23 @@ class CBLASGEMV(lp.ScalarCallable):
             # shapes aren't specialized enough to be resolved
             return self, clbl_inf_ctx
 
-        assert mat_descr.shape[1] == vec_descr.shape[0]
-        assert mat_descr.shape[0] == res_descr.shape[0]
-        assert len(vec_descr.shape) == len(res_descr.shape) == 1
+        mat_shape = mat_descr.array.rectangular_shape()
+        vec_shape = vec_descr.array.rectangular_shape()
+        res_shape = res_descr.array.rectangular_shape()
+        assert mat_shape[1] == vec_shape[0]
+        assert mat_shape[0] == res_shape[0]
+        assert len(vec_shape) == len(res_shape) == 1
         # handling only the easy case when stride == 1
-        assert vec_descr.dim_tags[0].stride == 1
-        assert mat_descr.dim_tags[1].stride == 1
-        assert res_descr.dim_tags[0].stride == 1
+        assert vec_descr.array.linear_strides()[0] == 1
+        assert mat_descr.array.linear_strides()[1] == 1
+        assert res_descr.array.linear_strides()[0] == 1
 
         return self.copy(arg_id_to_descr=arg_id_to_descr), clbl_inf_ctx
 
     def emit_call_insn(self, insn, target, expression_to_code_mapper):
         from pymbolic import var
         mat_descr = self.arg_id_to_descr[0]
-        m, n = mat_descr.shape
+        m, n = mat_descr.array.rectangular_shape()
         ecm = expression_to_code_mapper
         mat, vec = insn.expression.parameters
         result, = insn.assignees

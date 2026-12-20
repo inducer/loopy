@@ -26,7 +26,6 @@ THE SOFTWARE.
 
 import itertools
 import logging
-import sys
 from sys import intern
 from typing import (
     TYPE_CHECKING,
@@ -689,7 +688,7 @@ def get_auto_axis_iname_ranking_by_stride(
             kernel: LoopKernel,
             insn
         ) -> list[InameStr] | None:
-    from loopy.kernel.data import ImageArg, ValueArg
+    from loopy.kernel.data import ValueArg, is_image_arg
 
     approximate_arg_values = {}
     for arg in kernel.args:
@@ -723,7 +722,7 @@ def get_auto_axis_iname_ranking_by_stride(
         if arg is None:
             continue
 
-        if isinstance(arg, ImageArg):
+        if is_image_arg(arg):
             continue
 
         global_ary_acc_exprs.append(aae)
@@ -1114,8 +1113,20 @@ def guess_var_shape(
                 # no subscripts found, let's call it a scalar
                 shape = ()
         else:
+            from loopy.diagnostic import StaticValueFindingError
             from loopy.isl_helpers import static_max_of_pw_aff
             from loopy.symbolic import aff_to_expr
+
+            if bad_subscripts:
+                # FIXME: Accesses whose range cannot be determined are not
+                # reflected in the guessed shape. Bounds checking skips
+                # them as well.
+                warn_with_kernel(kernel, "arg_shape_guess_incomplete",
+                     f"while guessing the shape of '{var_name}': access "
+                     "range of subscript(s) "
+                     f"{', '.join(repr(str(s)) for s in bad_subscripts)} "
+                     "could not be determined and is not reflected in the "
+                     "guessed shape")
 
             shape: Sequence[ArithmeticExpression] | None = []
             for i, axis_name in enumerate(get_access_map_storage_names(access_range)):
@@ -1125,15 +1136,13 @@ def guess_var_shape(
                                 access_range.dim_max(
                                     axis_name, cache=kernel.isl_cache) + 1,
                                 constants_only=False)))
-                except Exception:
-                    print("While trying to find shape axis %d of "
-                            "variable '%s', the following "
-                            "exception occurred:" % (i, var_name),
-                            file=sys.stderr)
-                    print("*** ADVICE: You may need to manually specify the "
-                            "shape of argument '%s'." % (var_name),
-                            file=sys.stderr)
-                    raise
+                except StaticValueFindingError as e:
+                    raise LoopyError(
+                            f"cannot guess the shape of '{var_name}' "
+                            "(requested via shape=loopy.auto): no single "
+                            f"quasi-affine upper bound for axis {i} of its "
+                            f"access range '{access_range}' was found "
+                            f"({e}). Specify the shape manually.") from e
 
             shape = tuple(shape)
         result.append(shape)
@@ -1975,7 +1984,7 @@ def infer_args_are_input_output(kernel: LoopKernel):
         then the array is inferred as an input argument if it is either read at
         some point in the kernel or it is neither read nor written.
     """
-    from loopy.kernel.data import ArrayArg, ConstantArg, ImageArg, ValueArg
+    from loopy.kernel.data import ArrayArg, ValueArg
     new_args = []
 
     for arg in kernel.args:
@@ -1997,7 +2006,7 @@ def infer_args_are_input_output(kernel: LoopKernel):
                     arg = arg.copy(is_input=True)
                 else:
                     arg = arg.copy(is_input=False)
-        elif isinstance(arg, (ConstantArg, ImageArg, ValueArg)):
+        elif isinstance(arg, ValueArg):
             pass
         else:
             raise NotImplementedError("Unknown argument type %s." % type(arg))
@@ -2056,6 +2065,8 @@ class CallablesIDCollector(CombineMapper[frozenset[CallableId], []]):
     map_function_symbol = map_constant
     map_tagged_variable = map_constant
     map_nan = map_constant
+    map_group_hw_index = map_constant
+    map_local_hw_index = map_constant
 
 
 def get_resolved_callable_ids_called_by_knl(knl, callables, recursive=True):

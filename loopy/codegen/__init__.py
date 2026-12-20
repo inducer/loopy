@@ -550,6 +550,12 @@ def generate_code_v2(t_unit: TranslationUnit) -> CodeGenerationResult[Any]:
         from loopy.schedule import linearize
         t_unit = linearize(t_unit)
 
+    # Ordering restriction: storage instances are made explicit once
+    # address spaces and iname tags are final and the schedule (including
+    # save/reload of temporaries across global barriers) is known.
+    from loopy.transform.storage_instances import make_storage_instances_explicit
+    t_unit = make_storage_instances_explicit(t_unit)
+
     # Why diverge? Generated code for a non-entrypoint kernel and an entrypoint
     # kernel isn't same for a general loopy target. For example in OpenCL, a
     # kernel callable from host and the one supposed to be callable from device

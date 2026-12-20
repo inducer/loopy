@@ -33,6 +33,7 @@ from loopy.codegen import PreambleInfo, generate_body, generate_code, generate_c
 from loopy.codegen.result import CodeGenerationResult, GeneratedProgram
 from loopy.diagnostic import LoopyError, LoopyWarning
 from loopy.kernel import KernelState, LoopKernel
+from loopy.kernel.array_value import Array, make_array
 from loopy.kernel.creation import UniqueName, make_function, make_kernel
 from loopy.kernel.data import (
     AddressSpace,
@@ -68,6 +69,30 @@ from loopy.kernel.instruction import (
     OrderedAtomic,
     UseStreamingStoreTag,
     VarAtomicity,
+)
+from loopy.kernel.layout import (
+    ArrayLayout,
+    HardwareAxisMapping,
+    HardwareInstance,
+    ImageLayout,
+    InstancedLayout,
+    InstanceScope,
+    LinearLayout,
+    RectangularLayout,
+    RectangularPhysicalAxis,
+    SeparateLayout,
+    SequentialInameMapping,
+    SequentialInstance,
+    StorageKind,
+    VectorLayout,
+    make_c_layout,
+    make_f_layout,
+    make_image_layout,
+    make_instanced_layout,
+    make_linear_layout,
+    make_separate_layout,
+    make_strided_layout,
+    make_vector_layout,
 )
 from loopy.kernel.tools import (
     add_and_infer_dtypes,
@@ -140,6 +165,7 @@ from loopy.transform.data import (
     set_argument_order,
     set_array_axis_names,
     set_array_dim_names,
+    set_array_layout,
     set_temporary_address_space,
     set_temporary_scope,
     tag_array_axes,
@@ -200,6 +226,7 @@ from loopy.transform.privatize import (
 )
 from loopy.transform.realize_reduction import realize_reduction
 from loopy.transform.save import save_and_reload_temporaries
+from loopy.transform.storage_instances import make_storage_instances_explicit
 from loopy.transform.subst import (
     assignment_to_subst,
     expand_subst,
@@ -223,7 +250,9 @@ __all__ = [
     "VERSION",
     "ASTBuilderBase",
     "AddressSpace",
+    "Array",
     "ArrayArg",
+    "ArrayLayout",
     "Assignment",
     "AtomicInit",
     "AtomicUpdate",
@@ -246,13 +275,19 @@ __all__ = [
     "GeneratedProgram",
     "GlobalArg",
     "HappensAfter",
+    "HardwareAxisMapping",
+    "HardwareInstance",
     "ISPCTarget",
     "ImageArg",
+    "ImageLayout",
     "InKernelCallable",
+    "InstanceScope",
+    "InstancedLayout",
     "InstructionBase",
     "KernelArgument",
     "KernelState",
     "LegacyStringInstructionTag",
+    "LinearLayout",
     "LinearSubscript",
     "LoopKernel",
     "LoopyError",
@@ -271,8 +306,14 @@ __all__ = [
     "OrderedAtomic",
     "PreambleInfo",
     "PyOpenCLTarget",
+    "RectangularLayout",
+    "RectangularPhysicalAxis",
     "Reduction",
     "ScalarCallable",
+    "SeparateLayout",
+    "SequentialInameMapping",
+    "SequentialInstance",
+    "StorageKind",
     "SubstitutionRule",
     "Sync",
     "TaggedVariable",
@@ -287,6 +328,7 @@ __all__ = [
     "UseStreamingStoreTag",
     "ValueArg",
     "VarAtomicity",
+    "VectorLayout",
     "add_and_infer_dtypes",
     "add_barrier",
     "add_dependency",
@@ -344,12 +386,22 @@ __all__ = [
     "inline_callable_kernel",
     "join_inames",
     "linearize",
+    "make_array",
+    "make_c_layout",
     "make_copy_kernel",
     "make_einsum",
+    "make_f_layout",
     "make_function",
+    "make_image_layout",
+    "make_instanced_layout",
     "make_kernel",
+    "make_linear_layout",
     "make_program",
     "make_reduction_inames_unique",
+    "make_separate_layout",
+    "make_storage_instances_explicit",
+    "make_strided_layout",
+    "make_vector_layout",
     "map_domain",
     "map_instructions",
     "memoize_on_disk",
@@ -380,6 +432,7 @@ __all__ = [
     "set_argument_order",
     "set_array_axis_names",
     "set_array_dim_names",
+    "set_array_layout",
     "set_caching_enabled",
     "set_instruction_priority",
     "set_temporary_address_space",
@@ -401,7 +454,7 @@ __all__ = [
     "to_loopy_type",
     "unprivatize_temporaries_with_inames",
     "untag_inames",
-    ]
+]
 
 # }}}
 

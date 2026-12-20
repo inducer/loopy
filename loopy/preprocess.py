@@ -24,13 +24,14 @@ THE SOFTWARE.
 """
 
 import logging
-from typing import TYPE_CHECKING, TypeVar, cast
+from typing import TYPE_CHECKING, cast
 
 from typing_extensions import override
 
 
 logger = logging.getLogger(__name__)
 
+from dataclasses import replace
 from functools import partial
 
 import numpy as np
@@ -48,7 +49,6 @@ from loopy.kernel.data import (
     ArrayArg,
     KernelArgument,
     ValueArg,
-    _ArraySeparationInfo,
     auto,
     filter_iname_tags_by_type,
 )
@@ -68,17 +68,20 @@ from loopy.kernel.instruction import (
 )
 from loopy.symbolic import RuleAwareIdentityMapper
 from loopy.tools import memoize_on_disk
-from loopy.translation_unit import TranslationUnit, for_each_kernel
 
 # for the benefit of loopy.statistics, for now
 from loopy.type_inference import infer_unknown_types
 
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Callable, Sequence
+
+    from pymbolic.typing import ArithmeticExpression
 
     from loopy.kernel import LoopKernel
     from loopy.kernel.array import ArrayDimImplementationTag
+    from loopy.translation_unit import TranslationUnit
+    from loopy.types import LoopyType
     from loopy.typing import Expression
 
 
@@ -140,94 +143,139 @@ def check_reduction_iname_uniqueness(kernel):
 # }}}
 
 
-# {{{ make_arrays_for_sep_arrays
+# {{{ resolve_separate_arrays
 
-T = TypeVar("T")
+def resolve_separate_arrays(kernel: LoopKernel) -> LoopKernel:
+    """Separate array arguments are lowered late (see
+    :class:`loopy.kernel.layout.SeparateLayout`): the kernel keeps one
+    logical array, and its physical storage objects only appear in
+    signatures and runtime wrappers. This resolves pending legacy ``sep``
+    layout requests and makes sure the object names do not clash with
+    existing variables."""
+    from loopy.kernel.array import (
+        resolve_pending_separate_layout,
+        separate_object_names,
+    )
+    from loopy.kernel.data import TemporaryVariable
 
-
-def _remove_at_indices(
-        indices: frozenset[int], values: Iterable[T] | None
-        ) -> tuple[T, ...] | None:
-    """
-    Assumes *indices* is sorted.
-    """
-    if values is None:
-        return values
-
-    return tuple(val for i, val in enumerate(values) if i not in indices)
-
-
-@for_each_kernel
-def make_arrays_for_sep_arrays(kernel: LoopKernel) -> LoopKernel:
-    from loopy.kernel.array import SeparateArrayArrayDimTag
-    new_args = []
+    new_args = [resolve_pending_separate_layout(arg)
+                if isinstance(arg, ArrayArg) else arg
+                for arg in kernel.args]
+    if any(a is not b for a, b in zip(new_args, kernel.args, strict=True)):
+        kernel = kernel.copy(args=new_args)
 
     vng = kernel.get_var_name_generator()
-    made_changes = False
-
-    # {{{ rewrite arguments
-
     for arg in kernel.args:
-        if not isinstance(arg, ArrayArg) or arg.dim_tags is None:
-            new_args.append(arg)
+        if not isinstance(arg, ArrayArg):
             continue
-
-        sep_axis_indices = [
-                i for i, dim_tag in enumerate(arg.dim_tags)
-                if isinstance(dim_tag, SeparateArrayArrayDimTag)]
-
-        if not sep_axis_indices or arg._separation_info:
-            new_args.append(arg)
+        objs = separate_object_names(arg)
+        if objs is None:
             continue
-
-        made_changes = True
-
-        sep_axis_indices_set = frozenset(sep_axis_indices)
-
-        assert isinstance(arg.shape, tuple)
-        new_shape: tuple[Expression, ...] | None = \
-                _remove_at_indices(sep_axis_indices_set, arg.shape)
-        new_dim_tags: tuple[ArrayDimImplementationTag, ...] | None = \
-                _remove_at_indices(sep_axis_indices_set, arg.dim_tags)
-        new_dim_names: tuple[str | None, ...] | None = \
-                _remove_at_indices(sep_axis_indices_set, arg.dim_names)
-
-        sep_shape: list[Expression] = [arg.shape[i] for i in sep_axis_indices]
-        for i, sep_shape_i in enumerate(sep_shape):
-            if not isinstance(sep_shape_i, (int, np.integer)):
+        for key, oname in objs:
+            if vng.is_name_conflicting(oname):
                 raise LoopyError(
-                        f"Axis {sep_axis_indices[i]+1} (1-based) of "
-                        f"argument '{arg.name}' is tagged 'sep', but "
-                        "does not have constant length.")
+                        f"name '{oname}' for the separate subarray {key} of "
+                        f"argument '{arg.name}' conflicts with an existing "
+                        "variable")
+            vng.add_name(oname)
 
-        sep_info = _ArraySeparationInfo(
-                sep_axis_indices_set=sep_axis_indices_set,
-                subarray_names=constantdict({
-                    ind: vng(f"{arg.name}_s{'_'.join(str(i) for i in ind)}")
-                    for ind in np.ndindex(*cast("list[int]", sep_shape))}))
+    for tv in kernel.temporary_variables.values():
+        assert isinstance(tv, TemporaryVariable)
+        if separate_object_names(tv) is not None:
+            raise LoopyError(f"temporary variable '{tv.name}' has a separate "
+                             "layout, which is only supported for arguments")
 
-        new_args.append(arg.copy(_separation_info=sep_info))
-
-        for _ind, san in sorted(sep_info.subarray_names.items()):
-            new_args.append(
-                    arg.copy(
-                        name=san,
-                        shape=new_shape,
-                        dim_tags=new_dim_tags,
-                        dim_names=new_dim_names))
-
-    # }}}
-
-    if not made_changes:
-        return kernel
-
-    return kernel.copy(args=new_args)
-
+    return kernel
 
 # }}}
 
 
 # {{{ make temporary variables for offsets and strides
+
+def _make_args_for_separate_offsets_and_strides(
+            arg: ArrayArg,
+            vng: Callable[[str], str],
+            index_dtype: LoopyType,
+            additional_args: list[KernelArgument],
+        ) -> ArrayArg:
+    """Resolve :class:`loopy.auto` offsets and strides of the child of the
+    separate layout of *arg*. Each physical storage object receives its
+    own runtime arguments ``<object>_offset`` and ``<object>_stride<k>``
+    (*k* counting the axes of the object, i.e. without selector axes), as
+    the objects are distinct host arrays. Within the (single) child layout,
+    these are combined by
+    :func:`loopy.kernel.layout.make_per_object_expression`.
+    """
+    from loopy.kernel.array import get_separate_layout, make_separate_object_arg
+    from loopy.kernel.layout import (
+        RectangularLayout,
+        VectorLayout,
+        layout_terminal,
+        layout_with_terminal,
+        make_per_object_expression,
+        separate_object_name,
+    )
+    from loopy.typing import auto as lp_auto
+
+    sep = get_separate_layout(arg)
+    assert sep is not None
+    term = layout_terminal(sep.child)
+    if not isinstance(term, RectangularLayout) or term.is_resolved:
+        return arg
+
+    sel_axes = sep.selector_axes()
+    if any(ax is None for ax in sel_axes):
+        raise LoopyError(f"argument '{arg.name}': runtime (auto) strides or "
+                         "offsets are only supported for separate layouts "
+                         "whose selectors are logical axes")
+
+    vec = sep.child if isinstance(sep.child, VectorLayout) else None
+    vec_size = 1
+    if vec is not None:
+        vec_size = 4 if vec.length == 3 else vec.length
+
+    def scaled(v: ArithmeticExpression) -> ArithmeticExpression:
+        # (strides and offsets of a vector child are in units of vectors)
+        from pymbolic.primitives import FloorDiv
+        return v if vec_size == 1 else FloorDiv(v, vec_size)
+
+    from pymbolic.primitives import Variable
+
+    keys = sep.object_keys()
+    offsets: list[ArithmeticExpression] = []
+    strides: list[list[ArithmeticExpression]] = [[] for _ in term.axes]
+    for key in keys:
+        oname = separate_object_name(arg.name, key)
+        obj = make_separate_object_arg(arg, key)
+        obj_axes = obj.array.axis_names
+
+        if term.base_offset is lp_auto:
+            offset_name = vng(oname+"_offset")
+            additional_args.append(ValueArg(offset_name, index_dtype))
+            offsets.append(scaled(Variable(offset_name)))
+
+        for i, ax in enumerate(term.axes):
+            if ax.stride is lp_auto:
+                stride_name = vng(
+                        f"{oname}_stride{obj_axes.index(ax.logical_axis)}")
+                additional_args.append(ValueArg(stride_name, index_dtype))
+                strides[i].append(scaled(Variable(stride_name)))
+
+    sel_names = cast("Sequence[str]", sel_axes)
+    new_term = RectangularLayout(
+            axes=tuple(
+                ax if ax.stride is not lp_auto
+                else replace(ax, stride=make_per_object_expression(
+                    sel_names, keys, strides[i]))
+                for i, ax in enumerate(term.axes)),
+            base_offset=(term.base_offset if term.base_offset is not lp_auto
+                         else make_per_object_expression(
+                             sel_names, keys, offsets)))
+
+    from dataclasses import replace as dc_replace
+    return arg.copy(array=dc_replace(arg.array,
+            layout=layout_with_terminal(sep, new_term)))
+
 
 def make_args_for_offsets_and_strides(kernel: LoopKernel) -> LoopKernel:
     additional_args: list[KernelArgument] = []
@@ -242,7 +290,12 @@ def make_args_for_offsets_and_strides(kernel: LoopKernel) -> LoopKernel:
 
     new_args = []
     for arg in kernel.args:
-        if isinstance(arg, ArrayArg) and not arg._separation_info:
+        from loopy.kernel.array import get_separate_layout
+        if isinstance(arg, ArrayArg) and get_separate_layout(arg) is not None:
+            arg = _make_args_for_separate_offsets_and_strides(
+                    arg, vng, kernel.index_dtype, additional_args)
+
+        elif isinstance(arg, ArrayArg):
             what = f"offset for argument '{arg.name}'"
             if arg.offset is auto:
                 offset_name = vng(arg.name+"_offset")
@@ -276,7 +329,10 @@ def make_args_for_offsets_and_strides(kernel: LoopKernel) -> LoopKernel:
 
                     new_dim_tags = (*new_dim_tags, dim_tag)
 
-            arg = arg.copy(dim_tags=new_dim_tags)
+            if new_dim_tags != arg.dim_tags:
+                # (Only rebuild through legacy dim tags if something changed:
+                # explicit layouts may not round-trip through them.)
+                arg = arg.copy(dim_tags=new_dim_tags)
 
         new_args.append(arg)
 
@@ -684,19 +740,15 @@ def infer_arg_descr(t_unit: TranslationUnit) -> TranslationUnit:
                                      t_unit.entrypoints)
 
     for e in t_unit.entrypoints:
-        def _tuple_or_none(s):
-            if isinstance(s, tuple) or s in [None, auto]:
-                return s
-            else:
-                return (s,)
-
         arg_id_to_descr: dict[str, ArgDescriptor] = {}
         for arg in t_unit[e].args:
             if isinstance(arg, ArrayBase):
-                if arg.shape not in (None, auto):
+                # Arguments of unknown (auto) or unchecked shape are not
+                # described, as before.
+                if arg.array.shape is not auto and not arg.array.is_unchecked:
                     arg_id_to_descr[arg.name] = ArrayArgDescriptor(
-                            _tuple_or_none(arg.shape), arg.address_space,
-                            arg.dim_tags)
+                            array=arg.array,
+                            address_space=arg.address_space)
             elif isinstance(arg, ValueArg):
                 arg_id_to_descr[arg.name] = ValueArgDescriptor()
             else:
@@ -759,7 +811,7 @@ def _preprocess_single_kernel(kernel: LoopKernel, is_entrypoint: bool) -> LoopKe
 
     prepro_logger = ProcessLogger(logger, "%s: preprocess" % kernel.name)
 
-    kernel = make_arrays_for_sep_arrays(kernel)
+    kernel = resolve_separate_arrays(kernel)
 
     if is_entrypoint:
         kernel = make_args_for_offsets_and_strides(kernel)

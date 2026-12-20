@@ -31,11 +31,12 @@ import numpy as np
 
 import loopy as lp
 from loopy.diagnostic import AutomaticTestFailure, LoopyError
-from loopy.kernel.array import get_strides
+from loopy.typing import auto
 
 
 if TYPE_CHECKING:
     import pyopencl.array as cla
+    from pymbolic.typing import Expression
 
     from loopy.types import NumpyType
 
@@ -51,6 +52,34 @@ logger = logging.getLogger(__name__)
 def is_dtype_supported(dtype):
     # Work around https://github.com/numpy/numpy/issues/4317
     return dtype.kind in "biufc"
+
+
+def _get_runtime_shape_and_strides(kernel, arg, parameters):
+    """Return the evaluated host shape and strides (in units of the dtype)
+    of the array argument *arg*, from its runtime array interface."""
+    from pymbolic import evaluate
+
+    from loopy.target.execution import (
+        get_arg_runtime_interface,
+        runtime_host_shape,
+    )
+
+    rt_iface = get_arg_runtime_interface(kernel, arg)
+    if rt_iface is None:
+        raise LoopyError("array '%s' has no runtime array interface, "
+                "automatic testing is not supported" % arg.name)
+    host_shape = runtime_host_shape(rt_iface)
+    if host_shape is None or any(saxis is None for saxis in host_shape):
+        raise LoopyError("array '%s' needs known shape to use automatic "
+                "testing" % arg.name)
+    assert rt_iface.strides is not None
+    if any(s_i is auto for s_i in rt_iface.strides):
+        raise LoopyError("array '%s' needs known strides to use automatic "
+                "testing" % arg.name)
+
+    return (evaluate_shape(host_shape, parameters),
+            tuple(evaluate(cast("Expression", s_i), parameters)
+                  for s_i in rt_iface.strides))
 
 
 def evaluate_shape(shape, context):
@@ -109,14 +138,12 @@ class TestArgInfo:
 def make_ref_args(kernel, queue, parameters):
     import pyopencl as cl
     import pyopencl.array as cl_array
-    from pymbolic import evaluate
 
     from loopy.kernel.data import (
         ArrayArg,
-        ConstantArg,
-        ImageArg,
         TemporaryVariable,
         ValueArg,
+        is_image_arg,
     )
 
     ref_args = {}
@@ -138,24 +165,26 @@ def make_ref_args(kernel, queue, parameters):
 
             ref_arg_data.append(None)
 
-        elif isinstance(arg, (ArrayArg, ImageArg, ConstantArg)):
-            if arg.shape is None or any(saxis is None for saxis in arg.shape):
-                raise LoopyError("array '%s' needs known shape to use automatic "
-                        "testing" % arg.name)
-
-            shape = evaluate_shape(arg.shape, parameters)
+        elif isinstance(arg, ArrayArg):
             dtype = cast("NumpyType", arg.dtype).dtype
 
             is_output = arg.is_output
 
-            if isinstance(arg, ImageArg):
+            if is_image_arg(arg):
+                img_shape = arg.shape
+                if not isinstance(img_shape, tuple) or any(
+                        saxis is None for saxis in img_shape):
+                    raise LoopyError("array '%s' needs known shape to use "
+                            "automatic testing" % arg.name)
+                shape = evaluate_shape(img_shape, parameters)
                 storage_array = ary = cl_array.empty(
                         queue, shape, dtype, order="C")
                 numpy_strides = None
                 alloc_size = None
                 strides = None
             else:
-                strides = evaluate(get_strides(arg), parameters)
+                shape, strides = _get_runtime_shape_and_strides(
+                        kernel, arg, parameters)
 
                 alloc_size = sum(astrd*(alen-1) if astrd != 0 else alen-1
                         for alen, astrd in zip(shape, strides, strict=True)) + 1
@@ -172,13 +201,13 @@ def make_ref_args(kernel, queue, parameters):
 
                 storage_array = cl_array.empty(queue, alloc_size, dtype)
 
-            if is_output and isinstance(arg, ImageArg):
+            if is_output and is_image_arg(arg):
                 raise LoopyError("write-mode images not supported in "
                         "automatic testing")
 
             fill_rand(storage_array)
 
-            if isinstance(arg, ImageArg):
+            if is_image_arg(arg):
                 # must be contiguous
                 pre_run_ary = pre_run_storage_array = storage_array.copy()
 
@@ -224,9 +253,8 @@ def make_ref_args(kernel, queue, parameters):
 def make_args(kernel, queue, ref_arg_data, parameters):
     import pyopencl as cl
     import pyopencl.array as cl_array
-    from pymbolic import evaluate
 
-    from loopy.kernel.data import ArrayArg, ConstantArg, ImageArg, ValueArg
+    from loopy.kernel.data import ArrayArg, ValueArg, is_image_arg
 
     args = {}
     for arg, arg_desc in zip(kernel.args, ref_arg_data, strict=True):
@@ -243,7 +271,7 @@ def make_args(kernel, queue, ref_arg_data, parameters):
 
             args[arg.name] = arg_value
 
-        elif isinstance(arg, ImageArg):
+        elif is_image_arg(arg):
             if arg.name in kernel.get_written_variables():
                 raise NotImplementedError("write-mode images not supported in "
                         "automatic testing")
@@ -255,9 +283,9 @@ def make_args(kernel, queue, ref_arg_data, parameters):
             args[arg.name] = cl.image_from_array(
                     queue.context, arg_desc.ref_pre_run_array.get())
 
-        elif isinstance(arg, (ArrayArg, ConstantArg)):
-            shape = evaluate(arg.shape, parameters)
-            strides = evaluate(get_strides(arg), parameters)
+        elif isinstance(arg, ArrayArg):
+            shape, strides = _get_runtime_shape_and_strides(
+                    kernel, arg, parameters)
 
             dtype = arg.dtype
             itemsize = dtype.itemsize
@@ -466,8 +494,8 @@ def auto_test_vs_ref(
 
     ref_errors = []
 
-    from loopy.kernel.data import ImageArg
-    need_ref_image_support = any(isinstance(arg, ImageArg)
+    from loopy.kernel.data import is_image_arg
+    need_ref_image_support = any(is_image_arg(arg)
                                  for arg in ref_prog[ref_entrypoint].args)
 
     for dev in _enumerate_cl_devices_for_ref_test(

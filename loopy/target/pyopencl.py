@@ -47,12 +47,12 @@ from cgen import (
 from cgen.opencl import CLGlobal
 
 from loopy.diagnostic import LoopyError, LoopyTypeError
+from loopy.kernel.array import get_abi_var_descriptor
 from loopy.kernel.data import (
     ArrayArg,
-    ConstantArg,
-    ImageArg,
     TemporaryVariable,
     ValueArg,
+    is_image_arg,
 )
 from loopy.kernel.function_interface import ScalarCallable
 from loopy.schedule import CallKernel
@@ -689,7 +689,7 @@ def generate_value_arg_setup(
             add_buf_arg(arg_idx, kernel.index_dtype.numpy_dtype.char, passed_name)
             continue
 
-        var_descr = kernel.get_var_descriptor(passed_name)
+        var_descr = get_abi_var_descriptor(kernel, passed_name)
         assert var_descr.dtype is not None
 
         if not isinstance(var_descr, lp.ValueArg):
@@ -759,7 +759,7 @@ def generate_array_arg_setup(
         if passed_name in kernel.all_inames():
             continue
 
-        var_descr = kernel.get_var_descriptor(passed_name)
+        var_descr = get_abi_var_descriptor(kernel, passed_name)
         if isinstance(var_descr, ArrayBase):
             cl_indices_and_args.extend((arg_idx, passed_name))
 
@@ -829,12 +829,33 @@ class PyOpenCLPythonASTBuilder(PythonASTBuilderBase):
         return [], None
 
     def _get_global_temporaries(self, codegen_state: CodeGenerationState):
-        from loopy.kernel.data import AddressSpace
+        """Loopy-owned :attr:`~loopy.kernel.layout.StorageKind.GLOBAL_BUFFER`
+        storage objects used by some generated subkernel, with their live
+        ranges (see
+        :func:`loopy.schedule.liveness.get_global_temporary_live_ranges`)."""
+        from loopy.schedule.liveness import get_global_temporary_live_ranges
 
+        live_ranges = get_global_temporary_live_ranges(codegen_state.kernel)
         return sorted(
-            (tv for tv in codegen_state.kernel.temporary_variables.values()
-            if tv.address_space == AddressSpace.GLOBAL),
-            key=lambda tv: tv.name)
+            ((codegen_state.kernel.temporary_variables[name], lr)
+             for name, lr in live_ranges.items()),
+            key=lambda tv_lr: tv_lr[0].name)
+
+    def _get_global_temporary_alloc_code(
+            self, codegen_state: CodeGenerationState, tv: TemporaryVariable,
+            ) -> genpy.Generable:
+        from genpy import Assign
+        from pymbolic.mapper.stringifier import PREC_NONE
+
+        if tv.nbytes:
+            # NB: This does not prevent all zero-size allocations,
+            # as sizes are parametric, and allocation size
+            # could turn out to be zero at runtime.
+            ecm = self.get_expression_to_code_mapper(codegen_state)
+            nbytes_str = ecm(tv.nbytes, PREC_NONE, type_context="i")
+            return Assign(tv.name, f"allocator({nbytes_str})")
+        else:
+            return Assign(tv.name, "None")
 
     @override
     def get_temporary_decls(self,
@@ -842,33 +863,30 @@ class PyOpenCLPythonASTBuilder(PythonASTBuilderBase):
                 schedule_index: int
             ) -> list[genpy.Generable]:
         from genpy import Assign, Comment, Line
-        from pymbolic.mapper.stringifier import PREC_NONE
-        ecm = self.get_expression_to_code_mapper(codegen_state)
 
         global_temporaries = self._get_global_temporaries(codegen_state)
         if not global_temporaries:
             return []
 
-        allocated_var_names: list[str] = []
+        # Temporaries whose live range starts at an unconditional top-level
+        # subkernel launch are allocated just before that launch (see
+        # get_kernel_call). Those whose live range ends at such a launch
+        # are released right after it, all others at the end of the host
+        # program.
+        released_at_end: list[str] = []
         code_lines: list[genpy.Generable] = []
         code_lines.extend((Line(), Comment("{{{ allocate global temporaries"), Line()))
 
-        for tv in global_temporaries:
-            if not tv.base_storage:
-                if tv.nbytes:
-                    # NB: This does not prevent all zero-size allocations,
-                    # as sizes are parametric, and allocation size
-                    # could turn out to be zero at runtime.
-                    nbytes_str = ecm(tv.nbytes, PREC_NONE, type_context="i")
-                    allocated_var_names.append(tv.name)
-                    code_lines.append(Assign(tv.name,
-                                             f"allocator({nbytes_str})"))
-                else:
-                    code_lines.append(Assign(tv.name, "None"))
+        for tv, lr in global_temporaries:
+            if lr.allocate_before_subkernel is None:
+                code_lines.append(
+                        self._get_global_temporary_alloc_code(codegen_state, tv))
+                if lr.release_after_subkernel is None:
+                    released_at_end.append(tv.name)
 
         code_lines.extend((
             Assign("_global_temporaries",
-                "[{tvs}]".format(tvs=", ".join(tv for tv in allocated_var_names))),
+                "[{tvs}]".format(tvs=", ".join(released_at_end))),
             Line(),
             Comment("}}}"),
             Line()))
@@ -920,16 +938,16 @@ class PyOpenCLPythonASTBuilder(PythonASTBuilderBase):
                 else:
                     assert arg_name in struct_overflow_arg_names_set
 
-                    arg = kernel.get_var_descriptor(arg_name)
+                    arg = get_abi_var_descriptor(kernel, arg_name)
                     assert arg.dtype is not None
                     if isinstance(arg, ValueArg):
                         struct_pack_types.append(arg.dtype.numpy_dtype.char)
                         struct_pack_args.append(arg_name)
-                    elif isinstance(arg, (ArrayArg, ConstantArg, TemporaryVariable)):
+                    elif is_image_arg(arg):
+                        raise AssertionError()
+                    elif isinstance(arg, (ArrayArg, TemporaryVariable)):
                         struct_pack_types.append("P")
                         struct_pack_args.append(f"{arg_name}.svm_ptr")
-                    elif isinstance(arg, ImageArg):
-                        raise AssertionError()
                     else:
                         raise ValueError(f"unrecognized arg type: '{type(arg)}'")
 
@@ -962,8 +980,33 @@ class PyOpenCLPythonASTBuilder(PythonASTBuilderBase):
                     "version of PyOpenCL does not support allow_empty_ndrange. "
                     "Please upgrade to version 2020.2 or newer.", stacklevel=2)
 
+        # {{{ allocation/release of global temporaries following live ranges
+
+        from genpy import Statement as S
+
+        alloc_code: list[genpy.Generable] = []
+        release_code: list[genpy.Generable] = []
+        for tv, lr in self._get_global_temporaries(codegen_state):
+            if lr.allocate_before_subkernel == subkernel_name:
+                alloc_code.append(
+                        self._get_global_temporary_alloc_code(codegen_state, tv))
+                if lr.release_after_subkernel is None:
+                    alloc_code.append(
+                            S(f"_global_temporaries.append({tv.name})"))
+            if lr.release_after_subkernel == subkernel_name:
+                # Zero-size temporaries allocate as None, tolerate that.
+                # Releasing while the kernel may still be running is safe:
+                # OpenCL defers deallocation until the kernel completes, and
+                # any reuse by a pooled allocator is ordered by the
+                # wait_for chain of subsequent launches.
+                release_code.append(
+                        S(f"if {tv.name} is not None: {tv.name}.release()"))
+
+        # }}}
+
         # TODO: Generate finer-grained dependency structure
         return Suite([
+            *alloc_code,
             Comment("{{{ enqueue %s" % subkernel_name),
             Line(),
             Assign("_lpy_knl", "_lpy_cl_kernels."+subkernel_name),
@@ -989,6 +1032,7 @@ class PyOpenCLPythonASTBuilder(PythonASTBuilderBase):
                    "True, "  # allow_empty_ndrange
                    ")"),
             Assign("wait_for", "[_lpy_evt]"),
+            *release_code,
             Line(),
             Comment("}}}"),
             Line(),
@@ -1016,8 +1060,10 @@ def split_args_for_overflow(
     running_arg_size = pointer_size_nbytes
 
     for arg_name in passed_names:
-        arg = kernel.get_var_descriptor(arg_name)
-        if isinstance(arg, (ValueArg, ArrayArg, ConstantArg, TemporaryVariable)):
+        arg = get_abi_var_descriptor(kernel, arg_name)
+        if is_image_arg(arg):
+            regular_arg_names.append(arg_name)
+        elif isinstance(arg, (ValueArg, ArrayArg, TemporaryVariable)):
             if isinstance(arg, ValueArg):
                 assert arg.dtype is not None
                 arg_size = arg.dtype.numpy_dtype.itemsize
@@ -1031,8 +1077,6 @@ def split_args_for_overflow(
 
             running_arg_size += arg_size
 
-        elif isinstance(arg, ImageArg):
-            regular_arg_names.append(arg_name)
         else:
             raise ValueError(f"unrecognized arg type: '{type(arg)}'")
 

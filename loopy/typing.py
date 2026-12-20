@@ -69,7 +69,6 @@ if TYPE_CHECKING:
     from loopy.types import LoopyType
 
 
-# TODO: ArrayArgDescriptor: also looks for 'None' or 'auto' in the shape
 ShapeType: TypeAlias = tuple[ArithmeticExpression, ...]
 StridesType: TypeAlias = ShapeType
 
