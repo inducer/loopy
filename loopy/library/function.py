@@ -82,34 +82,43 @@ class IndexOfCallable(ScalarCallable):
 
         ary = expression_to_code_mapper.find_array(arg)
 
-        from pymbolic import evaluate
-
-        from loopy.kernel.array import get_access_info
-        access_info = get_access_info(expression_to_code_mapper.kernel,
-                ary, cast("ArithmeticExpression", arg.index),
-                lambda expr: evaluate(expr,
-                    expression_to_code_mapper.codegen_state.var_subst_map),
-                expression_to_code_mapper.codegen_state.vectorization_info)
-
-        from loopy.kernel.data import ImageArg
-        if isinstance(ary, ImageArg):
+        from loopy.kernel.data import is_image_arg
+        if is_image_arg(ary):
             raise LoopyError("%s does not support images" % self.name)
 
-        if self.name == "indexof":
-            return access_info.subscripts[0]
-        elif self.name == "indexof_vec":
-            from loopy.kernel.array import VectorArrayDimTag
-            ivec = None
-            for iaxis, dim_tag in enumerate(ary.dim_tags):
-                if isinstance(dim_tag, VectorArrayDimTag):
-                    ivec = iaxis
+        from loopy.kernel.array import lower_array_access
+        from loopy.kernel.layout import (
+            LinearCoordinate,
+            ScalarLane,
+            VectorCoordinate,
+            VectorLayout,
+            layout_find,
+        )
+        codegen_state = expression_to_code_mapper.codegen_state
+        lowered = lower_array_access(expression_to_code_mapper.kernel,
+                ary, tuple(cast("tuple[ArithmeticExpression, ...]",
+                                arg.index_tuple)),
+                codegen_state.implemented_domain,
+                codegen_state.vectorization_info,
+                var_subst_map=codegen_state.var_subst_map)
 
-            if ivec is None:
-                return access_info.subscripts[0]
+        coord = lowered.coordinate
+        lane = None
+        if isinstance(coord, VectorCoordinate):
+            if isinstance(coord.selection, ScalarLane):
+                lane = coord.selection.lane
+            coord = coord.child
+        if not isinstance(coord, LinearCoordinate):
+            raise LoopyError(f"{self.name}: unsupported layout of '{ary.name}'")
+
+        if self.name == "indexof":
+            return coord.element_index
+        elif self.name == "indexof_vec":
+            vec = layout_find(ary.array.layout, VectorLayout)
+            if vec is None or lane is None:
+                return coord.element_index
             else:
-                return (
-                    access_info.subscripts[0]*ary.shape[ivec]
-                    + access_info.vector_index)
+                return coord.element_index*vec.length + lane
 
         else:
             raise RuntimeError("should not get here")

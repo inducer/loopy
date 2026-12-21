@@ -61,14 +61,12 @@ from pytools.tag import Tag, Taggable, TagT
 
 from loopy.diagnostic import CannotBranchDomainTree, LoopyError, StaticValueFindingError
 from loopy.kernel.data import (
-    ArrayArg,
     # NOTE: this is imported `as` to help Sphinx disambiguate `loopy.match.Iname`.
     Iname as KernelIname,
     KernelArgument,
     SubstitutionRule,
     TemporaryVariable,
     ValueArg,
-    _ArraySeparationInfo,
     filter_iname_tags_by_type,
 )
 from loopy.tools import update_persistent_hash
@@ -145,6 +143,7 @@ class LoopKernel(Taggable):
     .. autoattribute:: iname_slab_increments
     .. autoattribute:: loop_priority
     .. autoattribute:: silenced_warnings
+    .. autoattribute:: storage_instances_explicit
     .. autoattribute:: applied_iname_rewrites
     .. autoattribute:: options
     .. autoattribute:: state
@@ -213,6 +212,13 @@ class LoopKernel(Taggable):
     """
     index_dtype: NumpyType = NumpyType(np.dtype(np.int32))  # ruff:ignore[function-call-in-dataclass-field-default]
     silenced_warnings: frozenset[str] = frozenset()
+
+    storage_instances_explicit: bool = False
+    """*True* once :func:`loopy.make_storage_instances_explicit` has been
+    applied: local and private temporaries then carry their owning storage
+    instance as named logical axes and an
+    :class:`~loopy.kernel.layout.InstancedLayout`. This complements
+    :attr:`state` (see :ref:`array-invariants`)."""
 
     # FIXME Yuck, this should go.
     overridden_get_grid_sizes_for_insn_ids: \
@@ -1402,6 +1408,7 @@ class LoopKernel(Taggable):
             "applied_iname_rewrites",
             "index_dtype",
             "silenced_warnings",
+            "storage_instances_explicit",
 
             # missing:
 
@@ -1458,14 +1465,6 @@ class LoopKernel(Taggable):
 
     def _with_new_tags(self, tags) -> LoopKernel:
         return replace(self, tags=tags)
-
-    @memoize_method
-    def _separation_info(self) -> dict[str, _ArraySeparationInfo]:
-        return {
-                arg.name: arg._separation_info
-                for arg in self.args
-                if isinstance(arg, ArrayArg) and arg._separation_info is not None
-                }
 
 # }}}
 

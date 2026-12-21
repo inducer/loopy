@@ -37,6 +37,7 @@ from loopy.symbolic import simplify_using_aff
 
 if TYPE_CHECKING:
     from loopy.kernel import LoopKernel
+    from loopy.kernel.layout import ArrayLayout
     from loopy.symbolic import LinearSubscript, Reduction
 
 
@@ -122,7 +123,11 @@ class VectorizabilityChecker(Mapper[bool, []]):
         if not isinstance(var, ArrayBase):
             raise LoopyError("non-array subscript '%s'" % expr)
 
-        index = expr.index_tuple
+        # Storage-instance axes are never vectorized; consider the
+        # per-instance array.
+        from loopy.kernel.array import per_instance_array, strip_instance_indices
+        index = strip_instance_indices(var, expr.index_tuple)
+        var = per_instance_array(var)
 
         index = tuple(
             simplify_using_aff(self.kernel, cast("ArithmeticExpression", idx_i))
@@ -130,21 +135,31 @@ class VectorizabilityChecker(Mapper[bool, []]):
 
         from pymbolic.primitives import Variable
 
-        from loopy.kernel.array import VectorArrayDimTag
+        from loopy.kernel.layout import VectorLayout, layout_find
         from loopy.symbolic import get_dependencies
+        from loopy.typing import auto
+
+        layout = var.array.layout
+        if layout is auto or var.array.axis_order is auto:
+            raise LoopyError(f"array '{name}' does not have a resolved layout")
+
+        # Layout-based: a subscript is vectorized along vec_iname if the
+        # vector layout's lane is the projection onto a logical axis whose
+        # index is exactly vec_iname. (Lowering then proves the identity lane
+        # permutation and lane invariance of the child coordinate.)
+        vec = layout_find(cast("ArrayLayout", layout), VectorLayout)
+        lane_axis = None if vec is None else vec.lane_axis()
 
         possible = None
 
-        assert isinstance(var.shape, tuple)
-        assert var.dim_tags is not None
-
-        for i in range(len(var.shape)):
-            idx_i = index[i]
+        for i, (axis_name, idx_i) in enumerate(
+                zip(var.array.axis_names, index, strict=True)):
             if (
-                    isinstance(var.dim_tags[i], VectorArrayDimTag)
+                    vec is not None
+                    and axis_name == lane_axis
                     and isinstance(idx_i, Variable)
                     and idx_i.name == self.vec_iname):
-                if var.shape[i] != self.vec_iname_length:
+                if vec.length != self.vec_iname_length:
                     raise UnvectorizableError("vector length was mismatched")
 
                 if possible is None:
@@ -156,7 +171,6 @@ class VectorizabilityChecker(Mapper[bool, []]):
                             "unvectorized subscript axis %d (1-based) of "
                             "expression '%s'"
                             % (self.vec_iname, i+1, expr))
-                    break
 
         return bool(possible)
 

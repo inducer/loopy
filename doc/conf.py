@@ -43,6 +43,8 @@ nitpick_ignore_regex = [
     ("py:class", r"KeyT"),
     ("py:class", r"loopy\.statistics\.KeyT"),
     ("py:class", r"_Tags_ish"),
+    # FIXME: loopy.diagnostic is not documented
+    ("py:exc", r".*LoopyError"),
 ]
 
 sphinxconfig_missing_reference_aliases = {
@@ -86,6 +88,8 @@ sphinxconfig_missing_reference_aliases = {
     "NoSyncScope": "obj:loopy.kernel.instruction.NoSyncScope",
     "BarrierKind": "obj:loopy.kernel.instruction.BarrierKind",
     "InsnId": "obj:loopy.typing.InsnId",
+    "ArrayLayout": "obj:loopy.kernel.layout.ArrayLayout",
+    "InstanceSpec": "obj:loopy.kernel.layout.InstanceSpec",
 }
 
 

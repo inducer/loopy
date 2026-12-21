@@ -53,7 +53,6 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 """
 
-import contextlib
 import enum
 import itertools
 from dataclasses import dataclass
@@ -222,7 +221,26 @@ class SubKernelArgInfo(KernelArgInfo):
 
 
 def _should_temp_var_be_passed(tv: TemporaryVariable) -> bool:
-    return tv.address_space == AddressSpace.GLOBAL and tv.initializer is None
+    """Whether *tv*, when used in a generated subkernel, is passed to it as
+    an argument (as opposed to being declared within the device program).
+
+    This is the case exactly for Loopy-owned
+    :attr:`~loopy.kernel.layout.StorageKind.GLOBAL_BUFFER` storage: it is
+    visible to all work items, so it cannot be a device-side automatic
+    declaration, and it is the only storage kind that can carry values
+    across generated-subkernel boundaries (see
+    :func:`loopy.schedule.liveness.get_global_temporary_live_ranges`).
+    Initialized read-only temporaries
+    (:attr:`~loopy.kernel.layout.StorageKind.CONSTANT_BUFFER`) are declared
+    in the device program instead. Local and private storage cannot
+    survive a launch boundary; values of such temporaries live across one are
+    rejected by
+    :func:`loopy.check.check_that_temporaries_are_defined_in_subkernels_where_used`.
+    """
+    from loopy.kernel.layout import StorageKind
+    from loopy.schedule.liveness import get_storage_kind
+    return (get_storage_kind(tv) == StorageKind.GLOBAL_BUFFER
+            and tv.initializer is None)
 
 
 class _SupportingNameTracker:
@@ -261,39 +279,26 @@ def _process_args_for_arg_info(
         supp_name_tracker: _SupportingNameTracker, used_only: bool,
         ) -> list[str]:
 
-    args_expected: set[str] = set()
-
     passed_arg_names: list[str] = []
     for arg in kernel.args:
         if used_only and not (arg.name in args_read or arg.name in args_written):
             continue
 
-        with contextlib.suppress(KeyError):
-            args_expected.remove(arg.name)
-
-        # Disregard the original array if it had a sep-tagged axis.
-        if isinstance(arg, ArrayArg):
-            if not arg._separation_info:
-                passed_arg_names.append(arg.name)
-                supp_name_tracker.add_supporting_names_for(arg.name)
-            else:
-                for sep_name in sorted(arg._separation_info.subarray_names.values()):
-                    # Separated arrays occur later in the argument list.
-                    # Mark them as accessed if the original array was,
-                    # we'll stumble on them when it is their turn.
-                    # Add them to args_expected to ensure they're not missed.
-                    if arg.name in args_read:
-                        args_read.add(sep_name)
-                        args_expected.add(sep_name)
-                    if arg.name in args_written:
-                        args_written.add(sep_name)
-                        args_expected.add(sep_name)
-
+        # A separate array is passed as its physical storage objects (late
+        # lowering of SeparateLayout: the kernel holds one logical array).
+        from loopy.kernel.array import separate_object_names
+        sep_objs = (separate_object_names(arg)
+                    if isinstance(arg, ArrayArg) else None)
+        if sep_objs is not None:
+            for _key, obj_name in sep_objs:
+                passed_arg_names.append(obj_name)
+                if arg.name in args_read:
+                    args_read.add(obj_name)
+                if arg.name in args_written:
+                    args_written.add(obj_name)
         else:
             passed_arg_names.append(arg.name)
-            supp_name_tracker.add_supporting_names_for(arg.name)
-
-    assert not args_expected
+        supp_name_tracker.add_supporting_names_for(arg.name)
 
     return passed_arg_names
 
@@ -526,17 +531,38 @@ def _check_for_access_races(
 
     # }}}
 
+    # Equal group IDs are required between the two copies iff different
+    # groups access different storage instances of the variable.
+    race_set = set_a & set_b & (unequal_local_id_set | unequal_group_id_set)
+    if _groups_access_distinct_instances(address_space):
+        race_set = race_set & equal_group_id_set
+
+    return not race_set.is_empty()
+
+
+def _groups_access_distinct_instances(address_space: AddressSpace) -> bool:
+    """Return *True* if work items in different work groups access distinct
+    storage instances of a variable in *address_space*.
+
+    This is the only address-space-specific part of the schedule-time race
+    check (:func:`_check_for_access_races`). It is redundant (but still
+    correct) once storage instances are explicit
+    (``make_storage_instances_explicit``): the group coordinates are then
+    part of the logical index tuple of a local array, so the collision query
+    on logical indices alone separates the instances. Once every local array
+    carries explicit instance axes, this helper may be deleted (returning
+    *False* throughout).
+    """
+    from loopy.kernel.data import AddressSpace
+
     if address_space == AddressSpace.GLOBAL:
-        return not (set_a
-                    & set_b
-                    & (unequal_local_id_set
-                       | unequal_group_id_set)
-                    ).is_empty()
+        return False
+    elif address_space == AddressSpace.LOCAL:
+        return True
     else:
-        return not (set_a
-                    & set_b
-                    & unequal_local_id_set
-                    & equal_group_id_set).is_empty()
+        raise ValueError(
+            f"unexpected address space for schedule-time race check: "
+            f"{address_space}")
 
 
 class AccessMapDescriptor(enum.Enum):

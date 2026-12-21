@@ -2165,6 +2165,14 @@ class PwAffEvaluationMapper(EvaluationMapperBase[nisl.PwAff]):
 
         return self.pw_zero + iexpr
 
+    def map_group_hw_index(self, expr: GroupHardwareAxisIndex, /) -> nisl.PwAff:
+        # Hardware axis indices have no affine representation in terms of
+        # loopy variables. (Callers needing one substitute a variable.)
+        from loopy.diagnostic import ExpressionNotAffineError
+        raise ExpressionNotAffineError(f"hardware axis index '{expr}'")
+
+    map_local_hw_index = map_group_hw_index
+
     @override
     def map_min(self, expr: p.Min, /) -> nisl.PwAff:
         from functools import reduce
@@ -2223,6 +2231,27 @@ class PwAffEvaluationMapper(EvaluationMapperBase[nisl.PwAff]):
     def map_comparison(self, expr: p.Comparison):
         raise ExpressionToAffineConversionError(
             "comparisons cannot be expressed in PwAff")
+
+    @override
+    def map_if(self, expr: p.If, /) -> nisl.PwAff:
+        cond_set = isl_set_from_expr(
+                {0: self.pw_zero, **self.context}, expr.condition)
+        then_pw = self.rec(expr.then)
+        else_pw = self.rec(expr.else_)
+
+        result: nisl.PwAff | None = None
+        for piece_set, piece_aff in then_pw.pieces():
+            pc = nisl.PwAff.from_piece_and_aff(piece_set & cond_set, piece_aff)
+            result = pc if result is None else result.union_max(pc)
+        not_cond = cond_set.complement()
+        for piece_set, piece_aff in else_pw.pieces():
+            pc = nisl.PwAff.from_piece_and_aff(piece_set & not_cond, piece_aff)
+            result = pc if result is None else result.union_max(pc)
+
+        if result is None:
+            return self.pw_zero
+
+        return result.coalesce()
 
 
 def aff_from_expr(
@@ -2819,8 +2848,19 @@ class PrimeAdder(IdentityMapper[[]]):
 
 # {{{ get access map
 
+def get_default_shape_axis_name(i: int) -> str:
+    """Return the canonical name of the logical array axis at zero-based
+    position *i* for arrays whose axes were not given names by the user.
+
+    Names in the ``_lpy_`` namespace are protected; these names are only
+    meaningful relative to the array's shape.
+    """
+    return f"_lpy_s{i}"
+
+
 def get_access_map_storage_names(access_map: nisl.Set | nisl.Map) -> Sequence[str]:
-    return [f"_lpy_s{i}" for i in range(access_map.space.dim(DimType.out))]
+    return [get_default_shape_axis_name(i)
+            for i in range(access_map.space.dim(DimType.out))]
 
 
 def get_access_map(
@@ -2869,7 +2909,7 @@ def get_access_map(
             set(allowed_constant_names) - access_map.space.param_names
         access_map = access_map.add_dims(DimType.param, allowed_constant_names)
 
-    storage_axis_names = [f"_lpy_s{i}" for i in range(dims)]
+    storage_axis_names = [get_default_shape_axis_name(i) for i in range(dims)]
     access_map = access_map.add_dims(DimType.out, storage_axis_names)
 
     from loopy.diagnostic import ExpressionToAffineConversionError

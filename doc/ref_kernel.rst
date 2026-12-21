@@ -529,9 +529,23 @@ Arguments
 
 .. autoclass:: ArrayArg
 
-.. autoclass:: ConstantArg
+.. autofunction:: GlobalArg
 
-.. autoclass:: ImageArg
+.. autofunction:: ConstantArg
+
+.. autofunction:: ImageArg
+
+.. note::
+
+    :func:`GlobalArg`, :func:`ConstantArg` and :func:`ImageArg` are factory
+    *functions* returning an :class:`ArrayArg`; they are not classes, so
+    ``isinstance(arg, ImageArg)`` no longer works. An image argument is an
+    :class:`ArrayArg` whose layout terminal is an
+    :class:`~loopy.kernel.layout.ImageLayout` (test with
+    ``loopy.kernel.data.is_image_arg`` or ``arg.is_image``); a constant
+    argument is a read-only :class:`ArrayArg` whose derived storage kind is
+    :attr:`~loopy.kernel.layout.StorageKind.CONSTANT_BUFFER` (test with
+    ``loopy.kernel.data.is_constant_arg``).
 
 .. _temporaries:
 
@@ -558,14 +572,161 @@ and related functions.
 For a string representation of types, all numpy types (e.g. ``float32`` etc.)
 are accepted, in addition to what is registered in :mod:`pyopencl`.
 
+.. _array-layouts:
+
+Array Shapes, Layouts and Storage
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Every array-valued argument (:class:`ArrayArg`) and temporary
+(:class:`TemporaryVariable`) *holds* an :class:`~loopy.kernel.array_value.Array` value in its
+``array`` attribute. The :class:`~loopy.kernel.array_value.Array` describes *what* the array is
+and *where* its elements live; everything else (data type, alignment,
+whether it is an input or output, who owns its storage, initializers, base
+storage) is part of the *role* described by the holding object.
+
+The model distinguishes the following notions. They are independent, and
+documentation and code should keep them apart:
+
+Logical shape
+    The set of valid logical subscript tuples, represented as a named
+    :class:`namedisl.Set` (:attr:`loopy.kernel.array_value.Array.shape`). Its set dimensions are
+    the logical axes, and its parameters are integer size parameters (which
+    must correspond to integral, read-only :class:`ValueArg`\ s). Shapes may
+    be non-rectangular and parametric, for example the triangle
+    ``[n] -> { [i, j] : 0 <= i <= j < n }``. Subscripts are matched to named
+    axes positionally via :attr:`loopy.kernel.array_value.Array.axis_order`. Unnamed axes (e.g.
+    from a :mod:`numpy`-style shape tuple) are named ``_lpy_s0``,
+    ``_lpy_s1``, ... A zero-dimensional shape ``{ [] }`` is a scalar; an empty
+    set is an array without elements. The logical shape says which values
+    exist, not how much storage is allocated. Bounds checking compares
+    access ranges against the exact logical shape.
+
+Layout
+    An immutable value (one of the classes in :mod:`loopy.kernel.layout`)
+    mapping each valid logical subscript to a physical storage object, a
+    storage instance, and a physical coordinate within it
+    (:attr:`loopy.kernel.array_value.Array.layout`). Layouts are compositional: a *terminal*
+    layout (:class:`~loopy.kernel.layout.LinearLayout`, :class:`~loopy.kernel.layout.RectangularLayout`
+    or :class:`~loopy.kernel.layout.ImageLayout`) gives the physical coordinate, and up to
+    three wrappers, outermost first, add further components:
+    :class:`~loopy.kernel.layout.InstancedLayout` (storage instances),
+    :class:`~loopy.kernel.layout.SeparateLayout` (selection among separate storage
+    objects), and :class:`~loopy.kernel.layout.VectorLayout` (vector lanes). Every layout
+    node sees the full, unchanged, named logical point. Layouts are total on
+    the logical shape and their quasi-affine components (lanes, selectors,
+    instance mappings) are :class:`namedisl.PwAff`\ s aligned to the shape's
+    axis names. Terminal address expressions are general :mod:`pymbolic`
+    expressions.
+
+    The combined map from a logical point to (storage object, storage
+    instance, reuse epoch, physical coordinate, vector lane) must be
+    *injective*. Loopy does not check this; it is a contract on whoever
+    provides the layout. Race and dependency analysis reason about logical
+    indices and are sound only because of this contract.
+
+    The physical extent of storage is always declared (the ``size`` of a
+    :class:`~loopy.kernel.layout.LinearLayout`, the ``physical_shape`` of an
+    :class:`~loopy.kernel.layout.ImageLayout`) or structurally derived (the axes of a
+    :class:`~loopy.kernel.layout.RectangularLayout`), never obtained by ranging an address
+    expression. A rectangular layout may describe a rectangular container
+    for a non-rectangular logical shape; the holes remain unused. A packed
+    triangle needs an explicit :class:`~loopy.kernel.layout.LinearLayout`::
+
+        lp.set_array_layout(knl, "a", lp.make_linear_layout(
+            "i + (j*(j+1))//2", "(n*(n+1))//2"))
+
+Storage instance
+    One execution-context realization of a physical storage object: a global
+    buffer has one instance, a local-memory array one per work group, a
+    private array one per work item. Which execution coordinates distinguish
+    instances is the :class:`~loopy.kernel.layout.InstanceScope`, derived from the layout
+    (an :class:`~loopy.kernel.layout.InstancedLayout` with a
+    :class:`~loopy.kernel.layout.HardwareInstance`). Extents reported by allocation are
+    per instance. A :class:`~loopy.kernel.layout.SequentialInstance` records that distinct
+    sequential epochs may reuse one physical instance.
+
+Address space and storage kind
+    The target storage mechanism, given by :class:`~loopy.kernel.layout.StorageKind`
+    (global buffer, constant buffer, local memory, private memory, image). It
+    is derived from the layout (and, for constant buffers, from the holder),
+    not stored. :class:`AddressSpace` values on arguments and temporaries
+    remain as construction-time requests.
+
+Lifetime
+    Whether a value persists across generated-subkernel launches, and when
+    its storage is allocated and released. It follows from the storage kind,
+    instance scope, ownership (argument versus temporary), and liveness. It
+    is not part of the layout.
+
+Constructing arrays
+~~~~~~~~~~~~~~~~~~~
+
+An :class:`~loopy.kernel.array_value.Array` is made with :func:`loopy.kernel.array_value.make_array`, and layouts
+with the ``make_*_layout`` factories (:func:`~loopy.kernel.layout.make_c_layout`,
+:func:`~loopy.kernel.layout.make_f_layout`, :func:`~loopy.kernel.layout.make_strided_layout`,
+:func:`~loopy.kernel.layout.make_linear_layout`, :func:`~loopy.kernel.layout.make_image_layout`,
+:func:`~loopy.kernel.layout.make_vector_layout`, :func:`~loopy.kernel.layout.make_separate_layout`,
+:func:`~loopy.kernel.layout.make_instanced_layout`), which parse, normalize and check their
+input. For example::
+
+    ary = lp.make_array(
+        "[n] -> { [i, j] : 0 <= i < n and 0 <= j < 4 }",
+        lp.make_vector_layout(
+            "j", 4, lp.make_c_layout(["i"], ["n"]), axis_names=["i", "j"]))
+    arg = lp.ArrayArg("a", np.float32, array=ary,
+                      address_space=lp.AddressSpace.GLOBAL)
+
+The layout of an existing array is changed with :func:`loopy.set_array_layout`
+or, using the legacy axis-tag syntax (see :ref:`data-dim-tags`),
+:func:`loopy.tag_array_axes`.
+
+Compatibility with the legacy array interface
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The legacy constructor arguments ``shape`` (tuples or strings), ``dim_tags``,
+``strides``, ``order``, ``offset``, ``dim_names``, ``storage_shape``, and
+``base_indices`` are still accepted, both by constructors and by ``copy()``,
+and are converted into an :class:`~loopy.kernel.array_value.Array`. They are not stored as
+canonical state. Notable consequences:
+
+- ``arg.shape``, ``arg.dim_tags``, ``arg.offset``, ``arg.dim_names``,
+  ``tv.storage_shape`` and ``tv.base_indices`` are computed, deprecated
+  compatibility views of the :class:`~loopy.kernel.array_value.Array`. ``.shape`` is a tuple
+  only for a zero-based box shape and raises
+  ``LoopyError`` otherwise (no bounding box is
+  substituted); ``.dim_tags`` is *None* for a layout that has no exact
+  legacy-tag spelling.
+- A legacy ``shape=None`` denotes an *unchecked* shape: a universe set of
+  known rank (one, unless the rank follows from other arguments) whose
+  extents are unknown. A *None* entry inside a shape tuple is an error.
+- While a shape is :class:`loopy.auto`, legacy layout arguments are kept as a
+  pending request and converted once the shape is known.
+- Shapes compare equal semantically (up to the cost-limited equality of
+  :mod:`namedisl`); layouts compare their expressions semantically, so that,
+  e.g., extents ``n + 2`` and ``2 + n`` are equal.
+- Pickles and persistent-cache keys of arrays have changed.
+
+Reference
+~~~~~~~~~
+
+.. automodule:: loopy.kernel.array_value
+
+.. automodule:: loopy.kernel.shape
+
+.. automodule:: loopy.kernel.layout
+
+.. currentmodule:: loopy
+
 .. _data-dim-tags:
 
 Data Axis Tags
 ^^^^^^^^^^^^^^
 
-Data axis tags specify how a multi-dimensional array (which is loopy's
-main way of storing data) is represented in (linear, 1D) computer
-memory. This storage format is given as a number of "tags", as listed
+Data axis tags are the legacy syntax for specifying how a
+multi-dimensional array (which is loopy's main way of storing data) is
+represented in (linear, 1D) computer memory. They are converted into an
+:ref:`array layout <array-layouts>` (see :func:`loopy.tag_array_axes`) and
+are only applicable to arrays whose logical shape is a box. This storage format is given as a number of "tags", as listed
 in the table below. Each axis of an array has a tag corresponding to it.
 In the user interface, array dim tags are specified as a tuple of these
 tags or a comma-separated string containing them, such as the following::

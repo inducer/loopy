@@ -61,7 +61,7 @@ from loopy.typing import ShapeType, auto
 
 
 if TYPE_CHECKING:
-    from collections.abc import Hashable, Iterable, Mapping, Sequence
+    from collections.abc import Hashable, Iterable, Sequence
 
     from pymbolic import ArithmeticExpression, Expression, Variable
 
@@ -426,15 +426,20 @@ class KernelArgument(ImmutableRecord, Taggable):
         return frozenset()
 
 
-@dataclass(frozen=True)
-class _ArraySeparationInfo:
-    """Not user-facing. If an array has been split because an axis
-    is tagged with :class:`~loopy.kernel.data.SeparateArrayArrayDimTag`,
-    this records the names of the actually present sub-arrays that
-    should be used to realize this array.
-    """
-    sep_axis_indices_set: frozenset[int]
-    subarray_names: Mapping[tuple[int, ...], str]
+def _array_supporting_names(ary: ArrayBase) -> frozenset[str]:
+    dim_tags = ary.dim_tags
+    offset = ary.offset
+    result = (_names_from_expr(None if offset is auto else offset)
+              | _names_from_dim_tags(dim_tags))
+    if dim_tags is None and ary.array.layout is not auto:
+        axis_names = (() if ary.array.axis_order is auto
+                      else ary.array.axis_names)
+        result = result | ary.array.layout.depends_on(axis_names)
+    if ary.array.axis_order is not auto:
+        # Layout expressions may refer to (bound) logical axis names, e.g.
+        # per-object strides of separate arrays.
+        result = result - frozenset(ary.array.axis_names)
+    return result
 
 
 class ArrayArg(ArrayBase, KernelArgument):
@@ -456,19 +461,24 @@ class ArrayArg(ArrayBase, KernelArgument):
             An instance of :class:`bool`. If set to *True*, expected to be provided
             by the caller. If *False*, the callee does not depend on the array
             at kernel entry.
+
+        .. attribute:: constant
+
+            If *True*, the array is read-only and requests constant-buffer
+            storage (:attr:`loopy.kernel.layout.StorageKind.CONSTANT_BUFFER`).
+            See :func:`ConstantArg`.
         """)
 
     address_space: AddressSpace
-
-    # _separation_info is not user-facing and hence not documented.
-    _separation_info: _ArraySeparationInfo | None
+    constant: bool
 
     allowed_extra_kwargs = (
             "address_space",
             "is_output",
             "is_input",
             "tags",
-            "_separation_info")
+            "constant",
+            "_is_image")
 
     def __init__(self, *args, **kwargs):
         if "address_space" not in kwargs:
@@ -476,17 +486,32 @@ class ArrayArg(ArrayBase, KernelArgument):
 
         kwargs["is_output"] = kwargs.pop("is_output", None)
         kwargs["is_input"] = kwargs.pop("is_input", None)
-        kwargs["_separation_info"] = kwargs.pop("_separation_info", None)
+        kwargs["constant"] = kwargs.pop("constant", False)
+
+        if kwargs["constant"] and kwargs["is_output"]:
+            raise LoopyError("constant arrays may not be outputs")
 
         super().__init__(*args, **kwargs)
 
-    min_target_axes = 0
-    max_target_axes = 1
+    @property
+    def storage_kind(self):
+        from loopy.kernel.layout import StorageKind
+        kind = self.array.storage_kind
+        if self.constant and kind == StorageKind.GLOBAL_BUFFER:
+            return StorageKind.CONSTANT_BUFFER
+        return kind
 
     def __str__(self):
         # Don't mention the type of array arg if shape is known
         # FIXME: Why?
-        include_typename = self.shape in (None, auto)
+        include_typename = self.array.shape is auto or self.constant \
+                or self.is_image
+        if self.is_image:
+            typename_override = "ImageArg"
+        elif self.constant:
+            typename_override = "ConstantArg"
+        else:
+            typename_override = None
 
         aspace_str = AddressSpace.stringify(self.address_space)
 
@@ -498,10 +523,23 @@ class ArrayArg(ArrayBase, KernelArgument):
         if not (self.is_input or self.is_output):
             inout.append("neither_in_nor_out?")
 
-        return (
-                self.stringify(include_typename=include_typename)
+        s = self.stringify(include_typename=include_typename)
+        if typename_override is not None:
+            s = s.replace(type(self).__name__, typename_override, 1)
+
+        return (s
                 + " " + "/".join(inout)
                 + " aspace: %s" % aspace_str)
+
+    def __eq__(self, other):
+        return (super().__eq__(other)
+                # NOTE: is_input/is_output deliberately not compared,
+                # as in the previous ArrayBase.__eq__ (see fusion).
+                and self.address_space == other.address_space
+                and self.constant == other.constant)
+
+    def __hash__(self):
+        return super().__hash__()
 
     def update_persistent_hash(self, key_hash, key_builder):
         """Custom hash computation function for use with
@@ -511,15 +549,20 @@ class ArrayArg(ArrayBase, KernelArgument):
         key_builder.rec(key_hash, self.address_space)
         key_builder.rec(key_hash, self.is_output)
         key_builder.rec(key_hash, self.is_input)
-        key_builder.rec(key_hash, self._separation_info)
+        key_builder.rec(key_hash, self.constant)
+
+    @property
+    def dimensions(self):
+        """Number of image dimensions (for image arguments)."""
+        return self.num_target_axes()
+
+    def get_arg_decl(self, ast_builder, name_suffix, shape, dtype, is_written):
+        assert self.is_image
+        return ast_builder.get_image_arg_decl(self.name + name_suffix, shape,
+                self.num_target_axes(), dtype, is_written)
 
     def supporting_names(self) -> frozenset[str]:
-        # Do not consider separation info here: The subarrays don't support, they
-        # replace this array.
-        return (
-                _names_from_expr(self.offset)
-                | _names_from_dim_tags(self.dim_tags)
-                )
+        return _array_supporting_names(self)
 
 
 # Making this a function prevents incorrect use in isinstance.
@@ -534,53 +577,36 @@ def GlobalArg(*args, **kwargs) -> ArrayArg:  # ruff:ignore[non-lowercase-functio
     return ArrayArg(*args, **kwargs)
 
 
-class ConstantArg(ArrayBase, KernelArgument):
-    __doc__ = ArrayBase.__doc__
-
-    def __init__(self, *args, **kwargs):
-        if kwargs.pop("address_space", AddressSpace.GLOBAL) != AddressSpace.GLOBAL:
-            raise LoopyError("'address_space' for ConstantArg must be GLOBAL.")
-        super().__init__(*args, **kwargs)
-
-    # Constant Arg cannot be an output
-    is_output = False
-    is_input = True
-    address_space = AddressSpace.GLOBAL
-
-    min_target_axes = 0
-    max_target_axes = 1
+def ConstantArg(*args, **kwargs) -> ArrayArg:  # ruff:ignore[non-lowercase-function-name]
+    """Return a read-only :class:`ArrayArg` requesting constant-buffer
+    storage. (Formerly a class.)"""
+    if kwargs.pop("address_space", AddressSpace.GLOBAL) != AddressSpace.GLOBAL:
+        raise LoopyError("'address_space' for ConstantArg must be GLOBAL.")
+    kwargs["address_space"] = AddressSpace.GLOBAL
+    kwargs["constant"] = True
+    kwargs["is_output"] = False
+    kwargs["is_input"] = True
+    return ArrayArg(*args, **kwargs)
 
 
-class ImageArg(ArrayBase, KernelArgument):
-    __doc__ = ArrayBase.__doc__
+def ImageArg(*args, **kwargs) -> ArrayArg:  # ruff:ignore[non-lowercase-function-name]
+    """Return an :class:`ArrayArg` whose layout terminal is an
+    :class:`~loopy.kernel.layout.ImageLayout`. (Formerly a class.)"""
+    if kwargs.pop("address_space", AddressSpace.GLOBAL) != AddressSpace.GLOBAL:
+        raise LoopyError("'address_space' for ImageArg must be GLOBAL.")
+    kwargs["address_space"] = AddressSpace.GLOBAL
+    kwargs["_is_image"] = True
+    kwargs["is_output"] = False
+    kwargs["is_input"] = True
+    return ArrayArg(*args, **kwargs)
 
-    def __init__(self, *args, **kwargs):
-        if kwargs.pop("address_space", AddressSpace.GLOBAL) != AddressSpace.GLOBAL:
-            raise LoopyError("'address_space' for ImageArg must be GLOBAL.")
-        super().__init__(*args, **kwargs)
 
-    min_target_axes = 1
-    max_target_axes = 3
+def is_image_arg(arg: object) -> bool:
+    return isinstance(arg, ArrayArg) and arg.is_image
 
-    # ImageArg cannot be an output (for now)
-    is_output = False
-    is_input = True
-    address_space = AddressSpace.GLOBAL
 
-    @property
-    def dimensions(self):
-        assert self.dim_tags is not None
-        return len(self.dim_tags)
-
-    def get_arg_decl(self, ast_builder, name_suffix, shape, dtype, is_written):
-        return ast_builder.get_image_arg_decl(self.name + name_suffix, shape,
-                self.num_target_axes(), dtype, is_written)
-
-    def supporting_names(self) -> frozenset[str]:
-        return (
-                _names_from_expr(self.offset)
-                | _names_from_dim_tags(self.dim_tags)
-                )
+def is_constant_arg(arg: object) -> bool:
+    return isinstance(arg, ArrayArg) and arg.constant
 
 
 class ValueArg(KernelArgument, Taggable):
@@ -647,8 +673,6 @@ class TemporaryVariable(ArrayBase):
     .. autoattribute:: _base_storage_access_may_be_aliasing
     """
 
-    storage_shape: ShapeType | None
-    base_indices: tuple[Expression, ...] | None
     address_space: AddressSpace | type[auto]
     base_storage: str | None
     """The name of a storage array that is to be used to actually
@@ -675,9 +699,6 @@ class TemporaryVariable(ArrayBase):
     declaration.
     """
 
-    min_target_axes: ClassVar[int] = 0
-    max_target_axes: ClassVar[int] = 1
-
     allowed_extra_kwargs = (
             "storage_shape",
             "base_indices",
@@ -692,7 +713,7 @@ class TemporaryVariable(ArrayBase):
                 self,
                 name: str,
                 dtype: ToLoopyTypeConvertible = None,
-                shape: ShapeType | type[auto] | None = auto,
+                shape: Any = auto,
                 address_space: AddressSpace | type[auto] | None = None,
                 dim_tags: Sequence[ArrayDimImplementationTag] | None = None,
                 offset: Expression | str | None = 0,
@@ -712,12 +733,17 @@ class TemporaryVariable(ArrayBase):
             ) -> None:
         """
         :arg dtype: :class:`loopy.auto` or a :class:`numpy.dtype`
-        :arg shape: :class:`loopy.auto` or a shape tuple
+        :arg shape: :class:`loopy.auto`, a shape tuple, or a named set
         :arg base_indices: :class:`loopy.auto` or a tuple of base indices
+            (translated into the lower bounds of the logical shape)
+        :arg storage_shape: per-axis physical extents (translated into the
+            layout)
         """
 
         if address_space is None:
             address_space = auto
+
+        array = kwargs.get("array")
 
         if initializer is None:
             pass
@@ -738,29 +764,33 @@ class TemporaryVariable(ArrayBase):
                         "dtype of array."
                         % name)
 
-            if shape is auto:
-                shape = initializer.shape
-            else:
-                if shape != initializer.shape:
-                    raise LoopyError(
-                            f"Shape of '{name}' does not match that of the"
-                            " initializer.")
+            if array is None:
+                if shape is auto:
+                    shape = initializer.shape
+                else:
+                    from loopy.kernel.array import _parse_shape_or_strides
+                    if (isinstance(shape, (tuple, str, int))
+                            and _parse_shape_or_strides(shape)
+                            != initializer.shape):
+                        raise LoopyError(
+                                f"Shape of '{name}' does not match that of the"
+                                " initializer.")
         else:
             raise LoopyError(
                     "temporary variable '%s': "
                     "initializer must be None or a numpy array"
                     % name)
 
-        if order is None:
-            order = "C"
-
-        if shape is not None:
-            from loopy.kernel.array import _parse_shape_or_strides
-            shape = _parse_shape_or_strides(shape)
-
-        if base_indices is None and shape is not auto and shape is not None:
-            assert isinstance(shape, tuple)
-            base_indices = (0,) * len(shape)
+        if array is None:
+            if order is None:
+                order = "C"
+            if shape is None:
+                raise LoopyError(
+                        f"temporary variable '{name}': shape=None is not "
+                        "supported, use loopy.auto")
+        else:
+            shape = None
+            order = None
 
         if not read_only and initializer is not None:
             raise LoopyError(
@@ -806,19 +836,77 @@ class TemporaryVariable(ArrayBase):
 
         return super().copy(**kwargs)
 
+    # {{{ legacy views
+
+    @property
+    def shape(self) -> ShapeType | type[auto]:
+        """Deprecated compatibility view: the per-axis extents of the box
+        shape (see :attr:`base_indices` for the lower bounds), or
+        :class:`loopy.auto`."""
+        if self.array.shape is auto:
+            return auto
+        box = self._legacy_box()
+        if box is None:
+            raise LoopyError(
+                    f"shape of temporary '{self.name}' "
+                    f"('{self.array.shape}') is not a box and has no tuple "
+                    "representation")
+        return tuple(ext for _, ext in box)
+
+    def _legacy_box(self) -> tuple[tuple[ArithmeticExpression,
+                                         ArithmeticExpression], ...] | None:
+        """The exact box of the logical shape if it is one, else the
+        allocation box described by the layout (e.g. for an inferred
+        nonrectangular shape, whose layout covers its bounding box)."""
+        box = self.array.box()
+        if box is None and not self.array.is_unchecked:
+            box = self.array._layout_box()
+        return box
+
+    @property
+    def base_indices(self) -> tuple[Expression, ...] | type[auto] | None:
+        """Deprecated compatibility view: the lower bounds of the box shape."""
+        if self.layout_request is not None and (
+                self.layout_request.base_indices is not None):
+            return self.layout_request.base_indices
+        if self.array.shape is auto:
+            return None
+        box = self._legacy_box()
+        if box is None:
+            return None
+        return tuple(o for o, _ in box)
+
+    @property
+    def storage_shape(self) -> ShapeType | None:
+        """Deprecated compatibility view: per-axis physical extents, if they
+        differ from the logical extents."""
+        if self.layout_request is not None:
+            return self.layout_request.storage_shape
+        return self._layout_storage_shape()
+
+    # }}}
+
     @property
     def nbytes(self) -> Expression:
-        if self.storage_shape is not None:
-            shape = self.storage_shape
-        else:
-            if self.shape is None:
-                raise ValueError("shape is None")
-            if self.shape is auto:
-                raise ValueError("shape is auto")
-            shape = cast("tuple[ArithmeticExpression]", self.shape)
-
         if self.dtype is None:
             raise ValueError("data type is indeterminate")
+        if self.array.shape is auto:
+            raise ValueError("shape is auto")
+
+        if self.array.layout is not auto:
+            alloc = self.array.physical_allocation()
+            obj, = alloc.objects
+            assert obj.element_extent is not None
+            vlen = obj.vector_length
+            vsize = 4 if vlen == 3 else vlen
+            from loopy.symbolic import flatten
+            return flatten(obj.element_extent * vsize * self.dtype.itemsize)
+
+        storage_shape = self.storage_shape
+        if storage_shape is not None:
+            shape = storage_shape
+        else:
+            shape = cast("tuple[ArithmeticExpression]", self.shape)
 
         from pytools import product
         return product(si for si in shape)*self.dtype.itemsize
@@ -841,8 +929,6 @@ class TemporaryVariable(ArrayBase):
     def __eq__(self, other):
         return (
                 super().__eq__(other)
-                and self.storage_shape == other.storage_shape
-                and self.base_indices == other.base_indices
                 and self.address_space == other.address_space
                 and self.base_storage == other.base_storage
                 and (
@@ -853,14 +939,15 @@ class TemporaryVariable(ArrayBase):
                     == other._base_storage_access_may_be_aliasing)
                 )
 
+    def __hash__(self):
+        return super().__hash__()
+
     def update_persistent_hash(self, key_hash, key_builder):
         """Custom hash computation function for use with
         :class:`pytools.persistent_dict.PersistentDict`.
         """
 
         super().update_persistent_hash(key_hash, key_builder)
-        key_builder.rec(key_hash, self.storage_shape)
-        key_builder.rec(key_hash, self.base_indices)
         key_builder.rec(key_hash, self.address_space)
         key_builder.rec(key_hash, self.base_storage)
 
@@ -874,8 +961,7 @@ class TemporaryVariable(ArrayBase):
 
     def supporting_names(self) -> frozenset[str]:
         return (
-                _names_from_expr(self.offset)
-                | _names_from_dim_tags(self.dim_tags)
+                _array_supporting_names(self)
                 | (
                     frozenset({self.base_storage})
                     if self.base_storage else frozenset())
