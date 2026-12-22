@@ -292,6 +292,32 @@ def test_c_execution_with_global_temporaries():
     assert np.allclose(knl(a=np.zeros(10, dtype=np.int32))[1], np.arange(10))
 
 
+@pytest.mark.parametrize("address_space", [
+    lp.AddressSpace.PRIVATE, lp.AddressSpace.GLOBAL])
+def test_callee_with_initialized_temporary(address_space):
+    values = np.arange(4, dtype=np.float64)
+    target = lp.CTarget()
+    callee = lp.make_function(
+        "{[i]: 0 <= i < 4}", "out[i] = values[i]",
+        [
+            lp.GlobalArg("out", shape=(4,), dtype=values.dtype),
+            lp.TemporaryVariable("values", shape=(4,), dtype=values.dtype,
+                                 initializer=values, read_only=True,
+                                 address_space=address_space),
+        ],
+        name="z_callee", target=target)
+    caller = lp.make_kernel(
+        "{[i]: 0 <= i < 4}", "[i]: out[i] = z_callee()",
+        [lp.GlobalArg("out", shape=(4,), dtype=values.dtype)],
+        name="a_caller", target=target)
+
+    # The caller sorts before the callee and needs its forward declaration.
+    code = lp.generate_code_v2(lp.merge([caller, callee])).device_code()
+    assert code.count("z_callee(") == 3  # declaration, call, and definition
+    assert code.index("z_callee(") < code.index("a_caller(")
+    assert "values[4]" in code
+
+
 def test_c_execution_with_private_constant_temporaries():
     # ensure that an initialized read-only private temporary is declared
     # static const, so that it is not copied onto the stack at each call
