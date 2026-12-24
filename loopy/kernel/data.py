@@ -280,10 +280,13 @@ class UnrollByLengthTag(Tag):
 
         knl = lp.tag_inames(knl, {"q": lp.UnrollByLengthTag("j")})
 
-    Each trip count gets a copy of the tagged loop. The tag can also
-    apply to the loop over *iname* itself. Loopy needs a sequential loop
-    with consecutive iterations, a constant upper bound on the trip count
-    and bounds known at the tagged loop. Otherwise it ignores the hint.
+    Apply the tag to *iname* itself or to an enclosing loop. Loopy
+    generates a copy of the tagged block for each possible trip count.
+
+    The loop over *iname* must have consecutive iterations and no
+    :class:`~loopy.kernel.data.InameImplementationTag`.
+    Loopy ignores the hint if it cannot determine the bounds on entry
+    to the tagged loop or prove a constant upper bound on the trip count.
     """
 
     iname: str

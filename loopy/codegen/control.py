@@ -127,7 +127,7 @@ def generate_code_for_sched_index(
             unroll_loop_body,
         )
 
-        # Re-enter this schedule item with one more length fixed per branch.
+        # Each branch revisits this loop with one more trip count fixed.
         targets = kernel.iname_tags_of_type(sched_item.iname, UnrollByLengthTag)
         for iname in sorted(tag.iname for tag in targets):
             if iname in codegen_state.unroll_bounds:
