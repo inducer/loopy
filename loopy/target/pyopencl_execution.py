@@ -333,8 +333,8 @@ class PyOpenCLExecutor(ExecutorBase):
                 print(output)
             else:
                 with open(
-                        self.t_unit[self.entrypoint].options.write_code, "w"
-                        ) as outf:
+                        self.t_unit[self.entrypoint].options.write_code,
+                        "w", encoding="utf-8") as outf:
                     outf.write(output)
 
         if t_unit[self.entrypoint].options.edit_code:

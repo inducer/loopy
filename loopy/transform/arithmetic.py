@@ -24,9 +24,17 @@ THE SOFTWARE.
 """
 
 
+from typing import TYPE_CHECKING, cast
+
 from loopy.diagnostic import LoopyError
 from loopy.kernel import LoopKernel
 from loopy.translation_unit import for_each_kernel
+
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+    from pymbolic import ArithmeticExpression
 
 
 # {{{ fold constants
@@ -153,9 +161,13 @@ def collect_common_factors_on_increment(kernel, var_name, vary_by_axes=()):
     def is_assignee(insn):
         return var_name in insn.assignee_var_names()
 
-    def iterate_as(cls, expr):
+    def iterate_as(
+            cls: type[Sum | Product],
+            expr: ArithmeticExpression,
+        ) -> Iterator[ArithmeticExpression]:
         if isinstance(expr, cls):
-            yield from expr.children
+            for child in expr.children:
+                yield from iterate_as(cls, child)
         else:
             yield expr
 
@@ -174,7 +186,7 @@ def collect_common_factors_on_increment(kernel, var_name, vary_by_axes=()):
                     % var_name)
 
         lhs = insn.assignee
-        rhs = insn.expression
+        rhs = cast("ArithmeticExpression", insn.expression)
 
         if is_zero(rhs):
             continue
@@ -259,7 +271,7 @@ def collect_common_factors_on_increment(kernel, var_name, vary_by_axes=()):
         index_key = extract_index_key(insn.assignee)
 
         lhs = insn.assignee
-        rhs = insn.expression
+        rhs = cast("ArithmeticExpression", insn.expression)
 
         if is_zero(rhs):
             new_insns.append(insn)
