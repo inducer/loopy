@@ -495,9 +495,8 @@ class TypeInferenceMapper(CombineMapper[Sequence[LoopyType], []]):
             # Numpy types are sized
             return [NumpyType(np.dtype(type(expr)))]
         elif dt.kind == "f":
-            if np.float32(expr) == np.float64(expr):  # pyright: ignore[reportArgumentType]
-                # No precision is lost by 'guessing' single precision, use that.
-                # This at least covers simple cases like '1j'.
+            value = cast("float", expr)
+            if np.float32(value) == np.float64(value):
                 return [NumpyType(np.dtype(np.float32))]
 
             return [NumpyType(np.dtype(np.float64))]

@@ -44,6 +44,7 @@ from loopy.kernel.data import (
     KernelArgument,
     SubstitutionRule,
     TemporaryVariable,
+    UnrollByLengthTag,
     ValueArg,
 )
 from loopy.kernel.function_interface import (
@@ -284,6 +285,7 @@ __all__ = [
     "TranslationUnit",
     "TypeCast",
     "UniqueName",
+    "UnrollByLengthTag",
     "UseStreamingStoreTag",
     "ValueArg",
     "VarAtomicity",

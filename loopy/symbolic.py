@@ -2219,6 +2219,10 @@ class PwAffEvaluationMapper(EvaluationMapperBase[nisl.PwAff]):
         raise ExpressionToAffineConversionError(
             "subscripts cannot be expressed in PwAff")
 
+    def map_type_cast(self, expr: TypeCast, /) -> nisl.PwAff:
+        raise ExpressionToAffineConversionError(
+            "type casts cannot be expressed in PwAff")
+
     @override
     def map_comparison(self, expr: p.Comparison):
         raise ExpressionToAffineConversionError(

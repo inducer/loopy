@@ -24,7 +24,7 @@ THE SOFTWARE.
 """
 
 import logging
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -171,6 +171,9 @@ class CodeGenerationState:
     schedule_index_end: int
     codegen_cache_manager: CodegenOperationCacheManager
     vectorization_info: VectorizationInfo | None = None
+    # First iteration and trip count for each loop specialized by an enclosing loop.
+    unroll_bounds: constantdict.constantdict[str, tuple[nisl.PwAff, int]] = field(
+            default_factory=constantdict.constantdict)
 
     # {{{ copy helpers
 
