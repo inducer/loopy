@@ -27,6 +27,7 @@ import logging
 from collections import defaultdict
 from dataclasses import dataclass
 from functools import reduce
+from itertools import pairwise
 from typing import TYPE_CHECKING, cast
 
 import numpy as np
@@ -1102,6 +1103,14 @@ def _get_topological_order(kernel: LoopKernel) -> Sequence[str]:
 
 
 def _check_variable_access_ordered_inner(kernel: LoopKernel) -> None:
+    # If each instruction depends on its predecessor in topological order,
+    # all accesses are ordered by transitivity. Avoid building a quadratic
+    # set of pairs for kernels with sequential dependencies.
+    topological_order = _get_topological_order(kernel)
+    if all(pred in kernel.id_to_insn[insn].depends_on
+            for pred, insn in pairwise(topological_order)):
+        return
+
     from loopy.kernel.tools import find_aliasing_equivalence_classes
     from loopy.symbolic import AccessRangeOverlapChecker
     overlap_checker = AccessRangeOverlapChecker(kernel)
@@ -1161,8 +1170,6 @@ def _check_variable_access_ordered_inner(kernel: LoopKernel) -> None:
     # }}}
 
     # {{{ remove pairs from dep_reqs_to_vars for which dependencies exist
-
-    topological_order = _get_topological_order(kernel)
 
     # TODO: Type this
     def satisfy_dep_reqs_in_order(dep_reqs_to_vars, edges, order) -> None:
