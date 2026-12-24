@@ -1103,9 +1103,8 @@ def _get_topological_order(kernel: LoopKernel) -> Sequence[str]:
 
 
 def _check_variable_access_ordered_inner(kernel: LoopKernel) -> None:
-    # If each instruction depends on its predecessor in topological order,
-    # all accesses are ordered by transitivity. Avoid building a quadratic
-    # set of pairs for kernels with sequential dependencies.
+    # If each instruction depends on its predecessor, transitivity orders
+    # every pair of accesses. Listing those pairs would take quadratic space.
     topological_order = _get_topological_order(kernel)
     if all(pred in kernel.id_to_insn[insn].depends_on
             for pred, insn in pairwise(topological_order)):

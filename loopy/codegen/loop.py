@@ -134,14 +134,14 @@ def generate_unroll_by_length(
             or kernel.iname_tags_of_type(iname, InameImplementationTag)):
         return None
 
-    # The implemented domain supplies the bounds on enclosing loops, even
-    # when they are parameters of a separate domain for the inner loop.
+    # The enclosing loops bound the parameters of the inner domain
+    # when the loops belong to separate domains.
     usable = get_usable_inames_for_conditional(
             kernel, sched_index, codegen_state.codegen_cache_manager)
     context = codegen_state.implemented_domain
     domain = kernel.get_inames_domain(iname) & context
     outer = domain.space.set_names - {iname}
-    # A temporary used as a parameter may be assigned inside the block.
+    # A temporary assigned inside the block may not yet have a value.
     if (not outer <= usable or domain.is_empty()
             or domain.space.param_names & kernel.temporary_variables.keys()):
         return None
@@ -164,8 +164,8 @@ def generate_unroll_by_length(
     first = first.move_dims(outer, DimType.in_)
     length = length.move_dims(outer, DimType.in_)
     result: list[CodeGenerationResult[Any]] = []
-    # Include the complement so that initialization and stores around an
-    # empty inner loop still run.
+    # The complement covers zero iterations. Initializers and stores
+    # outside the inner loop must still run in that case.
     for n in range(longest.to_python()+1):
         case = length.where("==", n) if n else context - length.aggregate_domain()
         if case.is_empty():

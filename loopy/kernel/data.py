@@ -272,16 +272,18 @@ class VectorizeTag(UniqueInameTag, HardwareConcurrentTag):
 
 @tag_dataclass
 class UnrollByLengthTag(Tag):
-    """Unroll *iname* by emitting a copy of the tagged loop for each
-    possible length of *iname*. In a nest *i, q, j* where the bounds of *j*
-    depend on *i*, select the length before entering *q* with::
+    """Unroll the loop over *iname* separately for each possible trip count.
+
+    For example, suppose the loops over *i*, *q* and *j* are nested in
+    that order and the bounds of *j* depend only on *i*. The following
+    tag selects the trip count of *j* before the loop over *q* begins::
 
         knl = lp.tag_inames(knl, {"q": lp.UnrollByLengthTag("j")})
 
-    The tagged loop may be *iname* itself. This hint applies to a scheduled
-    sequential loop with consecutive iterations, a constant upper bound on
-    its length and bounds available at the tagged loop. Otherwise the loop
-    keeps its usual implementation.
+    Each trip count gets a copy of the tagged loop. The tag can also
+    apply to the loop over *iname* itself. Loopy needs a sequential loop
+    with consecutive iterations, a constant upper bound on the trip count
+    and bounds known at the tagged loop. Otherwise it ignores the hint.
     """
 
     iname: str
