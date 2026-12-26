@@ -609,6 +609,30 @@ def test_bool_type_context(ctx_factory: cl.CtxFactory):
     assert out.get() == np.logical_and(7.0, 8.0)
 
 
+def test_float_constant_in_integer_context(ctx_factory: cl.CtxFactory):
+    ctx = ctx_factory()
+    queue = cl.CommandQueue(ctx)
+
+    knl = lp.make_kernel(
+        "{[i]: 0<=i<n}",
+        """
+        out[i] = a[i] * 1.5
+        out2[i] = a[i] + 0.1
+        out3[i] = a[i] << 2.0
+        """,
+        [
+            lp.GlobalArg("a", dtype=np.int32, shape=lp.auto),
+            lp.GlobalArg("out,out2,out3", dtype=np.int32, shape=lp.auto),
+            ...
+        ])
+
+    a = np.array([*range(-5, 6), 2**24 + 1], dtype=np.int32)
+    _evt, (out, out2, out3) = knl(queue, a=a)
+    assert np.array_equal(out, (a * 1.5).astype(np.int32))
+    assert np.array_equal(out2, (a + 0.1).astype(np.int32))
+    assert np.array_equal(out3, a << 2)
+
+
 def test_np_bool_handling(ctx_factory: cl.CtxFactory):
     import pymbolic.primitives as p
 
