@@ -539,7 +539,13 @@ class ExpressionToCExpressionMapper(IdentityMapper[[TypeContext]]):
             elif type_context == "d":
                 return Literal(repr(float(expr)))
             elif type_context in ["i", "b"]:
-                return int(expr)
+                if is_integer(expr):
+                    return int(expr)
+                value = cast("float", expr)
+                if value.is_integer():
+                    return int(value)
+                # int() would drop the fraction.
+                return Literal(repr(value))
             else:
                 if is_integer(expr):
                     return int(expr)
