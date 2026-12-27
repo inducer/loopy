@@ -328,11 +328,10 @@ def _default_check_result(result, ref_result):
         linf_err = (
                 np.max(np.abs(ref_result-result))
                 / np.max(np.abs(ref_result-result)))
-        # pylint: disable=bad-string-format-type
-        return (False,
-                # pylint: disable=bad-string-format-type
-                "results do not match -- (rel) l_2 err: %g, l_inf err: %g"
-                % (l2_err, linf_err))
+        return (
+            False,
+            f"results do not match -- (rel) l_2 err: {l2_err}, l_inf err: {linf_err}"
+        )
     else:
         return True, None
 

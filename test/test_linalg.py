@@ -78,9 +78,9 @@ def test_axpy(ctx_factory: cl.CtxFactory):
 
     for dtype, check, a, b in [
             (np.complex64, None, 5, 7),
-            (cltypes.float4, check_float4,  # pylint:disable=no-member
-                cltypes.make_float4(1, 2, 3, 4),  # pylint:disable=no-member
-                cltypes.make_float4(6, 7, 8, 9)),  # pylint:disable=no-member
+            (cltypes.float4, check_float4,
+                cltypes.make_float4(1, 2, 3, 4),
+                cltypes.make_float4(6, 7, 8, 9)),
             (np.float32, None, 5, 7),
             ]:
         knl = lp.make_kernel(
@@ -165,7 +165,7 @@ def test_plain_matrix_mul(ctx_factory: cl.CtxFactory):
     n = get_suitable_size(ctx)
 
     for dtype, check, vec_size in [
-            (cltypes.float4, check_float4, 4),  # pylint:disable=no-member
+            (cltypes.float4, check_float4, 4),
             (np.float32, None, 1),
             ]:
         knl = lp.make_kernel(

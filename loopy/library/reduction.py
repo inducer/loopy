@@ -759,13 +759,13 @@ class ReductionCallable(ScalarCallable):
     def with_types(self, arg_id_to_dtype, callables_table):
         scalar_dtype = arg_id_to_dtype[0]
         index_dtype = arg_id_to_dtype[1]
-        result_dtypes = self.name.reduction_op.result_dtypes(scalar_dtype,  # pylint: disable=no-member
+        result_dtypes = self.name.reduction_op.result_dtypes(scalar_dtype,
                 index_dtype)
 
         new_arg_id_to_dtype = constantdict(arg_id_to_dtype).mutate()
         new_arg_id_to_dtype[-1] = result_dtypes[0]
         new_arg_id_to_dtype[-2] = result_dtypes[1]
-        name_in_target = self.name.reduction_op.prefix(scalar_dtype,  # pylint: disable=no-member
+        name_in_target = self.name.reduction_op.prefix(scalar_dtype,
                 index_dtype) + "_op"
 
         return (self.copy(arg_id_to_dtype=new_arg_id_to_dtype.finish(),
@@ -789,7 +789,7 @@ class ArgExtOpCallable(ReductionCallable):
         if not isinstance(target, CFamilyTarget):
             raise NotImplementedError("non-C code generation for SegmentOpCallable")
 
-        op = self.name.reduction_op  # pylint: disable=no-member
+        op = self.name.reduction_op
         scalar_dtype = self.arg_id_to_dtype[-1]
         index_dtype = self.arg_id_to_dtype[-2]
 
@@ -826,7 +826,7 @@ class SegmentOpCallable(ReductionCallable):
         if not isinstance(target, CFamilyTarget):
             raise NotImplementedError("non-C code generation for SegmentOpCallable")
 
-        op = self.name.reduction_op  # pylint: disable=no-member
+        op = self.name.reduction_op
         scalar_dtype = self.arg_id_to_dtype[-1]
         segment_flag_dtype = self.arg_id_to_dtype[-2]
         prefix = op.prefix(scalar_dtype, segment_flag_dtype)

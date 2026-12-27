@@ -651,7 +651,7 @@ class CMathCallable(ScalarCallable):
             elif real_dtype == np.float32:
                 name = name + "f"  # fabsf
             elif (hasattr(np, "float128")
-                    and real_dtype == np.float128):  # pylint:disable=no-member
+                    and real_dtype == np.float128):
                 name = name + "l"  # fabsl
             else:
                 raise LoopyTypeError(f"{name} does not support type {dtype}")
@@ -697,7 +697,7 @@ class CMathCallable(ScalarCallable):
                 elif real_dtype == np.float32:
                     name = name + "f"  # fminf
                 elif (hasattr(np, "float128")
-                        and real_dtype == np.float128):  # pylint:disable=no-member
+                        and real_dtype == np.float128):
                     name = name + "l"  # fminl
                 else:
                     raise LoopyTypeError("%s does not support type %s"
