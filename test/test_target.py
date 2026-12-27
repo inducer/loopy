@@ -1038,6 +1038,18 @@ def test_cuda_specific_callables():
         lp.generate_code_v2(knl)
 
 
+def test_host_code_missing_arg_message():
+    knl = lp.make_kernel(
+        "{[i]: 0<=i<10}",
+        "out[i] = a*i",
+        [lp.GlobalArg("out", np.float32, shape=(10,)),
+         lp.ValueArg("a", np.float32)],
+        target=lp.PyOpenCLTarget())
+
+    host_code = lp.generate_code_v2(knl).host_code()
+    assert "input argument 'a' must be supplied" in host_code
+
+
 if __name__ == "__main__":
     import sys
     if len(sys.argv) > 1:
