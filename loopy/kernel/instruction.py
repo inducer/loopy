@@ -565,7 +565,7 @@ class InstructionBase(ImmutableRecord, Taggable):
 
         from loopy.tools import intern_frozenset_of_ids
 
-        if self.id is not None:  # pylint:disable=access-member-before-definition
+        if self.id is not None:
             self.id = intern(self.id)
         self.happens_after = constantdict({
                 intern(after_id): ha

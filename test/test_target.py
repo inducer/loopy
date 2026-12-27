@@ -602,7 +602,7 @@ def test_pyopencl_target_with_global_temps_with_base_storage(
 def test_glibc_bessel_functions(dtype):
     pytest.importorskip("scipy.special")
     from numpy.random import default_rng
-    from scipy.special import jn, yn  # pylint: disable=no-name-in-module
+    from scipy.special import jn, yn
 
     from loopy.target.c.c_execution import CCompiler
 
@@ -617,7 +617,7 @@ def test_glibc_bessel_functions(dtype):
         second_kind_bessel[i] = bessel_yn(n, x[i])
         """, target=lp.ExecutableCWithGNULibcTarget(compiler))
 
-    if knl.target.compiler.toolchain.cc not in ["gcc", "g++"]:  # pylint: disable=no-member
+    if knl.target.compiler.toolchain.cc not in ["gcc", "g++"]:
         pytest.skip("GNU-libc not found.")
 
     knl = lp.fix_parameters(knl, n=2)

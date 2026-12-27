@@ -93,7 +93,7 @@ class TargetBase(ABC):
             LoopyKeyBuilder()(self)
             object.__setattr__(self, "_hash_value", hash(key_hash.digest()))
 
-        return self._hash_value  # pylint: disable=no-member
+        return self._hash_value
 
     def update_persistent_hash(self, key_hash, key_builder):
         key_hash.update(type(self).__name__.encode())
