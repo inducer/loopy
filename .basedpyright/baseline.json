@@ -18104,8 +18104,8 @@
             {
                 "code": "reportUnknownMemberType",
                 "range": {
-                    "startColumn": 37,
-                    "endColumn": 61,
+                    "startColumn": 33,
+                    "endColumn": 57,
                     "lineCount": 1
                 }
             },
