@@ -52,6 +52,21 @@ def test_c_target():
                 2 * np.arange(16, dtype=np.float32))
 
 
+def test_cast_in_subscript():
+    from pymbolic import var
+
+    row = lp.TypeCast(np.int64, var("rows")[var("i")])
+    knl = lp.make_kernel(
+            "{[i, j]: 0<=i<2 and 0<=j<4}",
+            [lp.Assignment("out[i, j]", var("a")[row, var("j")])],
+            [lp.GlobalArg("a", np.float64, shape=(3, 4)), "..."],
+            target=lp.ExecutableCTarget())
+    a = np.arange(12, dtype=np.float64).reshape(3, 4)
+    rows = np.array([2, 0], dtype=np.uint32)
+    _, (out,) = knl(a=a, rows=rows)
+    np.testing.assert_array_equal(out, a[rows])
+
+
 def test_c_target_strides():
     from loopy.target.c import ExecutableCTarget
 

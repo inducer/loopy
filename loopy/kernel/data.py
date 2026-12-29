@@ -40,7 +40,7 @@ import numpy as np
 from typing_extensions import override
 
 from pytools import ImmutableRecord
-from pytools.tag import Tag, Taggable, TagT, UniqueTag as UniqueTagBase
+from pytools.tag import Tag, Taggable, TagT, UniqueTag as UniqueTagBase, tag_dataclass
 
 from loopy.diagnostic import LoopyError
 from loopy.kernel.array import ArrayBase, ArrayDimImplementationTag
@@ -86,6 +86,8 @@ __doc__ = """
 .. autoclass:: VectorizeTag
 
 .. autoclass:: UnrollTag
+
+.. autoclass:: UnrollByLengthTag
 
 .. autoclass:: Iname
 """
@@ -266,6 +268,28 @@ class VectorizeTag(UniqueInameTag, HardwareConcurrentTag):
     @override
     def __str__(self):
         return "vec"
+
+
+@tag_dataclass
+class UnrollByLengthTag(Tag):
+    """Unroll the loop over *iname* separately for each possible trip count.
+
+    For example, suppose the loops over *i*, *q* and *j* are nested in
+    that order and the bounds of *j* depend only on *i*. The following
+    tag selects the trip count of *j* before the loop over *q* begins::
+
+        knl = lp.tag_inames(knl, {"q": lp.UnrollByLengthTag("j")})
+
+    Apply the tag to *iname* itself or to an enclosing loop. Loopy
+    generates a copy of the tagged block for each possible trip count.
+
+    The loop over *iname* must have consecutive iterations and no
+    :class:`~loopy.kernel.data.InameImplementationTag`.
+    Loopy ignores the hint if it cannot determine the bounds on entry
+    to the tagged loop or prove a constant upper bound on the trip count.
+    """
+
+    iname: str
 
 
 class UnrollTag(InameImplementationTag):

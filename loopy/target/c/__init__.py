@@ -1681,6 +1681,13 @@ class CWithGNULibcASTBuilder(CASTBuilder):
         callables.update(get_gnu_libc_callables())
         return callables
 
+    @override
+    def emit_unroll_hint(self, value: int | None) -> Generable:
+        from cgen import Pragma
+        if value:
+            return Pragma(f"GCC unroll {value}")
+        return super().emit_unroll_hint(value)
+
 
 class ExecutableCWithGNULibcTarget(ExecutableCTarget):
     def get_device_ast_builder(self):
