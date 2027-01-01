@@ -392,6 +392,20 @@ def test_scalar_global_args():
     assert out == (n*(n-1)/2)
 
 
+@pytest.mark.parametrize(("dtype", "exponent"), [
+    (np.int32, 3), (np.int64, 5), (np.float64, 3), (np.float64, -2)])
+def test_c_int_pow(dtype, exponent):
+    knl = lp.make_kernel(
+            "{[i]: 0<=i<n}",
+            f"out[i] = a[i]**{exponent}",
+            target=lp.ExecutableCTarget())
+    a = np.arange(1, 6, dtype=dtype)
+
+    _evt, (out,) = knl(a=a)
+
+    np.testing.assert_allclose(out, a.astype(np.float64)**exponent)
+
+
 if __name__ == "__main__":
     import sys
     if len(sys.argv) > 1:

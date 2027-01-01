@@ -336,7 +336,7 @@ def _preamble_generator(
                           n =  -n;
                         }""")
 
-            yield (f"07_{func.c_name}", f"""
+            yield (f"40_{func.c_name}", f"""
             static inline {res_ctype} {func.c_name}({base_ctype} x, {exp_ctype} n) {{
               if (n == 0)
                 return 1;
