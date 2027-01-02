@@ -639,7 +639,7 @@ class CMathCallable(ScalarCallable):
             dtype = arg_num_to_dtype[0].numpy_dtype
 
             # type ignore because I think .real exists on all numpy arrays
-            real_dtype = np.empty(0, dtype=dtype).real.dtype  # pyright: ignore[reportAttributeAccessIssue]
+            real_dtype = np.empty(0, dtype=dtype).real.dtype
 
             if dtype.kind in ("u", "i"):
                 # ints and unsigned casted to float32
