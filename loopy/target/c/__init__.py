@@ -827,8 +827,8 @@ class CMathCallable(ScalarCallable):
                                                             "isnani64"}:
             dtype = self.arg_id_to_dtype[0]
             ctype = target.dtype_to_typename(dtype)
-            yield (f"08_c_{self.name_in_target}", f"""
-            static inline static int {self.name_in_target}({ctype} x) {{
+            yield (f"40_c_{self.name_in_target}", f"""
+            static inline int {self.name_in_target}({ctype} x) {{
               return 0;
             }}""")
 
