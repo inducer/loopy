@@ -26,7 +26,7 @@ THE SOFTWARE.
 
 import logging
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
@@ -52,6 +52,7 @@ if TYPE_CHECKING:
 
     from loopy.codegen.result import CodeGenerationResult
     from loopy.kernel import LoopKernel
+    from loopy.kernel.layout import RuntimeArrayInterface
     from loopy.schedule.tools import KernelArgInfo
     from loopy.types import LoopyType
 
@@ -118,6 +119,7 @@ class PyOpenCLExecutionWrapperGenerator(ExecutionWrapperGeneratorBase):
 
     def handle_alloc(
             self, gen: CodeGenerator, arg: ArrayArg,
+            rt_iface: RuntimeArrayInterface,
             strify: Callable[[Expression], str],
             skip_arg_checks: bool) -> None:
         """
@@ -125,14 +127,16 @@ class PyOpenCLExecutionWrapperGenerator(ExecutionWrapperGeneratorBase):
         """
         from pymbolic import var
 
-        from loopy.kernel.array import get_strides
-        strides = get_strides(arg)
+        assert rt_iface.physical_shape is not None
+        assert rt_iface.strides is not None
+        strides = rt_iface.strides
         num_axes = len(strides)
 
         assert arg.dtype is not None
         itemsize = arg.dtype.numpy_dtype.itemsize
         for i in range(num_axes):
-            gen("_lpy_ustrides_%d = %s" % (i, strify(strides[i])))
+            gen("_lpy_ustrides_%d = %s" % (i, strify(
+                cast("Expression", strides[i]))))
 
         if not skip_arg_checks:
             for i in range(num_axes):
@@ -140,11 +144,12 @@ class PyOpenCLExecutionWrapperGenerator(ExecutionWrapperGeneratorBase):
                         "\"'%s' has negative stride in axis %d\""
                         % (i, arg.name, i))
 
-        assert isinstance(arg.shape, tuple)
         sym_ustrides = tuple(
                 var("_lpy_ustrides_%d" % i)
                 for i in range(num_axes))
-        sym_shape = tuple(arg.shape[i] for i in range(num_axes))
+        sym_shape = tuple(
+                cast("Expression", rt_iface.physical_shape[i])
+                for i in range(num_axes))
 
         size_expr = 1 + sum(
                 integer_expr_or_err(astrd)*(integer_expr_or_err(alen)-1)
@@ -194,6 +199,7 @@ class PyOpenCLExecutionWrapperGenerator(ExecutionWrapperGeneratorBase):
 
     def generate_invocation(self, gen: CodeGenerator, kernel: LoopKernel,
             kai: KernelArgInfo, host_program_name: str, args: Sequence[str]) -> None:
+        from loopy.kernel.array import get_abi_var_descriptor
         if kernel.options.cl_exec_manage_array_events:
             gen("""
                 if wait_for is None:
@@ -202,8 +208,8 @@ class PyOpenCLExecutionWrapperGenerator(ExecutionWrapperGeneratorBase):
 
             gen("")
             for arg_name in kai.passed_arg_names:
-                arg = kernel.arg_dict[arg_name]
-                if isinstance(arg, ArrayArg):
+                arg = get_abi_var_descriptor(kernel, arg_name)
+                if isinstance(arg, ArrayArg) and not arg.is_image:
                     gen(f"wait_for.extend({arg.name}.events)")
             gen("")
 
@@ -214,9 +220,9 @@ class PyOpenCLExecutionWrapperGenerator(ExecutionWrapperGeneratorBase):
         if kernel.options.cl_exec_manage_array_events:
             gen("")
             for arg_name in kai.passed_arg_names:
-                arg = kernel.arg_dict[arg_name]
-                if (isinstance(arg, ArrayArg)
-                        and arg.name in kernel.get_written_variables()):
+                arg = get_abi_var_descriptor(kernel, arg_name)
+                if (isinstance(arg, ArrayArg) and not arg.is_image
+                        and arg.name in kai.written_names):
                     gen(f"{arg.name}.add_event(_lpy_evt)")
 
     # }}}
@@ -225,6 +231,7 @@ class PyOpenCLExecutionWrapperGenerator(ExecutionWrapperGeneratorBase):
 
     def generate_output_handler(self, gen: CodeGenerator,
             kernel: LoopKernel, kai: KernelArgInfo) -> None:
+        from loopy.kernel.array import expand_abi_names, get_abi_var_descriptor
         options = kernel.options
 
         if not options.no_numpy:
@@ -234,7 +241,7 @@ class PyOpenCLExecutionWrapperGenerator(ExecutionWrapperGeneratorBase):
                 gen("out_host = True")
 
             for arg_name in kai.passed_arg_names:
-                arg = kernel.arg_dict[arg_name]
+                arg = get_abi_var_descriptor(kernel, arg_name)
                 if arg.is_output:
                     np_name = "_lpy_%s_np_input" % arg.name
                     gen("if out_host or %s is not None:" % np_name)
@@ -248,16 +255,16 @@ class PyOpenCLExecutionWrapperGenerator(ExecutionWrapperGeneratorBase):
             gen("return _lpy_evt, {%s}"
                     % ", ".join(f'"{arg_name}": {arg_name}'
                         for arg_name in kai.passed_arg_names
-                        if kernel.arg_dict[arg_name].is_output))
+                        if get_abi_var_descriptor(kernel, arg_name).is_output))
         else:
             passed_arg_names_set = frozenset(kai.passed_arg_names)
             out_names = [
                     # Must ensure that these occur in the same order as in
                     # kernel.args.
-                    arg.name
-                    for arg in kernel.args
-                    if arg.name in passed_arg_names_set
-                    if arg.is_output]
+                    name
+                    for name in expand_abi_names(
+                        kernel, [arg.name for arg in kernel.args if arg.is_output])
+                    if name in passed_arg_names_set]
             if out_names:
                 gen("return _lpy_evt, (%s,)"
                         % ", ".join(out_names))

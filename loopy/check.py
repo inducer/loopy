@@ -45,7 +45,6 @@ from loopy.diagnostic import (
 )
 from loopy.kernel.array import (
     ArrayBase,
-    ArrayDimImplementationTag,
     FixedStrideArrayDimTag,
     SeparateArrayArrayDimTag,
 )
@@ -54,7 +53,6 @@ from loopy.kernel.data import (
     ArrayArg,
     AxisTag,
     InameImplementationTag,
-    TemporaryVariable,
 )
 from loopy.kernel.function_interface import CallableKernel
 from loopy.kernel.instruction import (
@@ -69,9 +67,7 @@ from loopy.symbolic import (
     ResolvedFunction,
     SubArrayRef,
     WalkMapper,
-    get_access_map_storage_names,
     guarded_pwaff_from_expr,
-    pwaff_from_expr,
 )
 from loopy.translation_unit import (
     CallableId,
@@ -84,13 +80,14 @@ from loopy.typing import auto, not_none
 
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Collection, Mapping, Sequence
 
     import pymbolic.primitives as p
     from pymbolic import ArithmeticExpression
     from pymbolic.typing import Expression
 
     from loopy.kernel import LoopKernel
+    from loopy.kernel.instruction import InstructionBase
 
 
 logger = logging.getLogger(__name__)
@@ -203,37 +200,6 @@ def check_functions_are_resolved(kernel: LoopKernel) -> None:
 
 
 @check_each_kernel
-def check_separated_array_consistency(kernel: LoopKernel) -> None:
-    # Boo. This is (part of) the price of redundant representation.
-    for arg in kernel.args:
-        if isinstance(arg, ArrayArg) and arg._separation_info is not None:
-            sep_indices = arg._separation_info.sep_axis_indices_set
-            for subarg_name in arg._separation_info.subarray_names.values():
-                sub_arg = kernel.arg_dict[subarg_name]
-
-                from loopy.preprocess import _remove_at_indices
-
-                assert arg.shape is None or isinstance(arg.shape, tuple)
-                if _remove_at_indices(sep_indices, arg.shape) != sub_arg.shape:
-                    raise LoopyError(
-                            f"Shapes of '{arg.name}' and associated sep array "
-                            "'{sub_arg.name}' are not consistent.")
-
-                assert arg.dim_tags is None or isinstance(arg.dim_tags, tuple)
-                if _remove_at_indices(sep_indices, arg.dim_tags) != sub_arg.dim_tags:
-                    raise LoopyError(
-                            f"Dim tags of '{arg.name}' and associated sep array "
-                            "'{sub_arg.name}' are not consistent.")
-
-                for attr_name in ["address_space", "is_input", "is_output"]:
-                    if getattr(arg, attr_name) != getattr(sub_arg, attr_name):
-                        raise LoopyError(
-                                f"Attribute '{attr_name}' of "
-                                f"'{arg.name}' and associated sep array "
-                                f"'{sub_arg.name}' is not consistent.")
-
-
-@check_each_kernel
 def check_offsets_and_dim_tags(kernel: LoopKernel) -> None:
     from pymbolic.primitives import ExpressionNode, Variable
 
@@ -243,55 +209,61 @@ def check_offsets_and_dim_tags(kernel: LoopKernel) -> None:
     dep_mapper: DependencyMapper[[]] = DependencyMapper()
 
     def ensure_depends_only_on_arguments(
-            what: str, expr: str | Expression) -> None:
+            what: str, expr: str | Expression,
+            bound_names: Collection[str] = ()) -> None:
         if isinstance(expr, str):
             expr = Variable(expr)
 
+        # (*bound_names*: logical axis names, which may occur e.g. in
+        # per-object strides of separate arrays)
+        allowed = arg_name_vars | {Variable(n) for n in bound_names}
         deps = dep_mapper(expr)
-        if not deps <= arg_name_vars:
+        if not deps <= allowed:
             raise LoopyError(
                     f"not all names in {what} are arguments: "
-                    + ", ".join(str(v) for v in deps - arg_name_vars))
+                    + ", ".join(str(v) for v in deps - allowed))
 
     # {{{ process arguments
 
-    new_args = []
     for arg in kernel.args:
-        if isinstance(arg, ArrayArg):
-            what = f"offset of argument '{arg.name}'"
-            if arg.offset is None:
-                continue
-            if arg.offset is auto:
-                pass
-            elif isinstance(arg.offset, (int, np.integer, ExpressionNode, str)):
-                ensure_depends_only_on_arguments(what, arg.offset)
+        if not isinstance(arg, ArrayArg):
+            continue
 
-            else:
-                raise LoopyError(f"invalid value of offset for '{arg.name}'")
+        if arg.dim_tags is None and arg.array.layout is not auto:
+            # layout without a legacy representation: check all names it
+            # refers to
+            deps = arg.array.depends_on() - set(arg.array.axis_names)
+            if not deps <= set(kernel.arg_dict):
+                raise LoopyError(
+                        f"not all names in layout of argument '{arg.name}' "
+                        "are arguments: "
+                        + ", ".join(sorted(deps - set(kernel.arg_dict))))
+            continue
 
-            if arg.dim_tags is None:
-                new_dim_tags: tuple[ArrayDimImplementationTag, ...] | None = \
-                        arg.dim_tags
-            else:
-                new_dim_tags = ()
-                for iaxis, dim_tag in enumerate(arg.dim_tags):
-                    if isinstance(dim_tag, FixedStrideArrayDimTag):
-                        what = (f"stride for axis {iaxis+1} (1-based) of "
-                                        f"of argument '{arg.name}'")
-                        if dim_tag.stride is auto:
-                            pass
-                        elif isinstance(
-                                dim_tag.stride, (int, np.integer, ExpressionNode)):
-                            ensure_depends_only_on_arguments(what, dim_tag.stride)
-                        else:
-                            raise LoopyError(f"invalid value of {what}")
+        axis_names = (() if arg.array.axis_order is auto
+                      else arg.array.axis_names)
+        what = f"offset of argument '{arg.name}'"
+        if arg.offset is None:
+            continue
+        if arg.offset is auto:
+            pass
+        elif isinstance(arg.offset, (int, np.integer, ExpressionNode, str)):
+            ensure_depends_only_on_arguments(what, arg.offset, axis_names)
+        else:
+            raise LoopyError(f"invalid value of offset for '{arg.name}'")
 
-                    assert new_dim_tags is not None
-                    new_dim_tags = (*new_dim_tags, dim_tag)
-
-            arg = arg.copy(dim_tags=new_dim_tags)
-
-        new_args.append(arg)
+        for iaxis, dim_tag in enumerate(arg.dim_tags or ()):
+            if isinstance(dim_tag, FixedStrideArrayDimTag):
+                what = (f"stride for axis {iaxis+1} (1-based) of "
+                                f"of argument '{arg.name}'")
+                if dim_tag.stride is auto:
+                    pass
+                elif isinstance(
+                        dim_tag.stride, (int, np.integer, ExpressionNode)):
+                    ensure_depends_only_on_arguments(
+                            what, dim_tag.stride, axis_names)
+                else:
+                    raise LoopyError(f"invalid value of {what}")
 
     # }}}
 
@@ -577,56 +549,271 @@ def check_for_unused_inames(kernel: LoopKernel) -> None:
             % unused_inames)
 
 
-def _is_racing_iname_tag(tv: TemporaryVariable, tag: InameImplementationTag) -> bool:
-    from loopy.kernel.data import (
-        AddressSpace,
-        ConcurrentTag,
-        GroupInameTag,
-        LocalInameTagBase,
-        auto,
-    )
+# {{{ per-instruction write race check
 
-    if tv.address_space == AddressSpace.PRIVATE:
-        return (
-                isinstance(tag, ConcurrentTag)
-                and not isinstance(tag, (LocalInameTagBase, GroupInameTag)))
+def _get_write_race_instance_tag_types(
+            kernel: LoopKernel, var_name: str
+        ) -> tuple[type[InameImplementationTag], ...]:
+    """Return the iname tag types whose inames identify the *storage instance*
+    of *var_name* rather than distinct concurrent accesses to one instance.
 
+    Two execution instances that differ in an iname with one of these tags
+    access different storage instances, so they cannot race on *var_name*.
+    In the two-copy collision query of :func:`_find_write_race`, inames with
+    these tags are required to be equal between the two copies, and they do
+    not count as racing coordinates.
+
+    .. note::
+
+        This is the only address-space-specific part of the per-instruction
+        write race check. It is redundant (but still correct) for arrays whose
+        storage instances have been made explicit by
+        ``make_storage_instances_explicit``: their logical index tuple then
+        includes the group/item coordinates, so the collision query alone
+        separates instances. Once every local/private array carries explicit
+        instance axes, this helper may be deleted and replaced by ``()``.
+    """
+    from loopy.kernel.data import GroupInameTag, LocalInameTagBase
+
+    if var_name in kernel.arg_dict:
+        return ()
+
+    tv = kernel.temporary_variables[var_name]
+    if tv.address_space == AddressSpace.GLOBAL:
+        return ()
     elif tv.address_space == AddressSpace.LOCAL:
-        return (
-                isinstance(tag, ConcurrentTag)
-                and not isinstance(tag, GroupInameTag))
-
-    elif tv.address_space == AddressSpace.GLOBAL:
-        return isinstance(tag, ConcurrentTag)
-
-    elif tv.address_space == auto:
-        raise LoopyError("scope of temp var '%s' has not yet been"
-                "determined" % tv.name)
-
+        return (GroupInameTag,)
+    elif tv.address_space == AddressSpace.PRIVATE:
+        return (GroupInameTag, LocalInameTagBase)
+    elif tv.address_space is auto:
+        raise LoopyError("address space of temporary variable '%s' has not "
+                "yet been determined" % tv.name)
     else:
-        raise ValueError("unexpected value of temp_var.address_space for "
+        raise ValueError("unexpected value of address_space for "
                 "temporary variable '%s'" % tv.name)
+
+
+def _get_assignee_index_info(
+            assignee: Expression
+        ) -> tuple[tuple[Expression, ...] | None, frozenset[str]]:
+    """Return ``(index_tuple, swept_inames)`` for an assignee expression.
+    *index_tuple* is *None* if the logical index tuple of the assignee cannot
+    be determined (e.g. for linear subscripts).
+    """
+    import pymbolic.primitives as prim
+
+    from loopy.symbolic import LinearSubscript
+
+    if isinstance(assignee, SubArrayRef):
+        return (assignee.subscript.index_tuple,
+                frozenset(iname.name for iname in assignee.swept_inames))
+    elif isinstance(assignee, LinearSubscript):
+        return None, frozenset()
+    elif isinstance(assignee, prim.Subscript):
+        return assignee.index_tuple, frozenset()
+    elif isinstance(assignee, prim.Variable):
+        return (), frozenset()
+    else:
+        return None, frozenset()
+
+
+@dataclass(frozen=True)
+class _WriteRaceResult:
+    racing_inames: frozenset[str]
+    """Concurrent inames along which two colliding writes may differ."""
+
+    exact: bool
+    """*False* if part of the logical index tuple could not be represented as
+    a quasi-affine expression and was over-approximated."""
+
+
+def _find_write_race(
+            kernel: LoopKernel,
+            insn: InstructionBase,
+            var_name: str,
+            assignees: Sequence[Expression],
+        ) -> _WriteRaceResult | None:
+    """Two-copy collision query over *logical* indices for writes of
+    *insn* to *var_name* via *assignees*.
+
+    Duplicates the execution coordinates of *insn*, requires a difference in
+    at least one concurrent coordinate that races on *var_name*, requires
+    equal storage-instance coordinates (see
+    :func:`_get_write_race_instance_tag_types`), requires equal logical index
+    tuples, and intersects with the domain, the assumptions and the
+    (quasi-affine) predicates of *insn*.
+
+    Index components (or predicates) that are not quasi-affine are left
+    unconstrained, which over-approximates the set of collisions.
+
+    :returns: *None* if no collision is possible.
+    """
+    from pymbolic import var
+    from pymbolic.mapper.substitutor import make_subst_func
+
+    from loopy.diagnostic import ExpressionToAffineConversionError
+    from loopy.kernel.data import ConcurrentTag
+    from loopy.symbolic import SubstitutionMapper, condition_to_set, get_dependencies
+
+    instance_tag_types = _get_write_race_instance_tag_types(kernel, var_name)
+
+    def has_tag_type(iname: str, tag_types: tuple[type, ...]) -> bool:
+        return any(isinstance(tag, tag_types) for tag in kernel.iname_tags(iname))
+
+    racing_inames = sorted(
+            iname for iname in insn.within_inames
+            if has_tag_type(iname, (ConcurrentTag,))
+            and not has_tag_type(iname, instance_tag_types))
+    if not racing_inames:
+        return None
+
+    instance_inames = sorted(
+            iname for iname in insn.within_inames
+            if instance_tag_types and has_tag_type(iname, instance_tag_types))
+
+    index_tuples: list[tuple[Expression, ...] | None] = []
+    swept_inames: set[str] = set()
+    for assignee in assignees:
+        idx, swept = _get_assignee_index_info(assignee)
+        index_tuples.append(idx)
+        swept_inames.update(swept)
+
+    all_inames = sorted(insn.within_inames | swept_inames)
+    domain = (kernel.get_inames_domain(frozenset(all_inames))
+              .project_out_except(all_inames, dim_type=DimType.out))
+    if kernel.assumptions is not None:
+        domain, assumptions = nisl.align_two(domain, kernel.assumptions)
+        domain = domain & assumptions
+
+    # Constant parameters are shared between the two copies. Parameters that
+    # may vary across execution instances (data-dependent loop bounds, i.e.
+    # written temporaries) are duplicated, conservatively.
+    const_names = kernel.get_unwritten_value_args()
+
+    exprs_used: list[Expression] = [*insn.predicates]
+    for idx in index_tuples:
+        if idx is not None:
+            exprs_used.extend(idx)
+    referenced_names = set()
+    for expr in exprs_used:
+        referenced_names.update(get_dependencies(expr))
+    extra_params = sorted(
+            (referenced_names & const_names) - set(domain.space.param_names)
+            - set(domain.space.set_names))
+    if extra_params:
+        domain = domain.add_dims(DimType.param, extra_params)
+
+    varying_params = [name for name in domain.space.param_names
+                      if name not in const_names]
+    copy_b_names = {name: f"{name}'" for name in [*all_inames, *varying_params]}
+
+    domain_b = domain.rename_dims(list(copy_b_names.items()))
+    domain_a, domain_b = nisl.align_two(domain, domain_b)
+    pair = domain_a & domain_b
+
+    to_copy_b = SubstitutionMapper(make_subst_func(
+        {name: var(b_name) for name, b_name in copy_b_names.items()}))
+
+    v = pair.var_pw_affs
+
+    # {{{ predicates
+
+    for pred in insn.predicates:
+        for pred_expr in [pred, to_copy_b(pred)]:
+            pred_set = condition_to_set(v, pred_expr)
+            if pred_set is not None:
+                pair = pair & pred_set
+
+    # }}}
+
+    # {{{ equal storage instance, different concurrent coordinates
+
+    for iname in instance_inames:
+        pair = pair & v[iname].where("==", v[copy_b_names[iname]])
+
+    differ = pair.empty_like_me()
+    for iname in racing_inames:
+        differ = differ | v[iname].where("!=", v[copy_b_names[iname]])
+    pair = pair & differ
+
+    if pair.is_empty():
+        return None
+
+    # }}}
+
+    # {{{ equal logical index tuples
+
+    exact = True
+
+    def to_pw_aff(expr: Expression) -> nisl.PwAff | None:
+        try:
+            return guarded_pwaff_from_expr(v, expr)
+        except ExpressionToAffineConversionError:
+            return None
+
+    collisions = pair.empty_like_me()
+    for idx_a in index_tuples:
+        for idx_b in index_tuples:
+            if idx_a is None or idx_b is None or len(idx_a) != len(idx_b):
+                exact = False
+                collisions = collisions | pair
+                continue
+
+            colliding = pair
+            for axis_a, axis_b in zip(idx_a, idx_b, strict=True):
+                pw_a = to_pw_aff(axis_a)
+                pw_b = to_pw_aff(to_copy_b(axis_b))
+                if pw_a is None or pw_b is None:
+                    exact = False
+                    continue
+                colliding = colliding & pw_a.where("==", pw_b)
+
+            collisions = collisions | colliding
+
+    # }}}
+
+    if collisions.is_empty():
+        return None
+
+    v = collisions.var_pw_affs
+    return _WriteRaceResult(
+            racing_inames=frozenset(
+                iname for iname in racing_inames
+                if not (collisions
+                        & v[iname].where("!=", v[copy_b_names[iname]])
+                        ).is_empty()),
+            exact=exact)
 
 
 @check_each_kernel
 def check_for_write_races(kernel: LoopKernel) -> None:
     """
     Check if any memory accesses lead to write races.
+
+    For each array written by an instruction, this performs a two-copy
+    collision query over the *logical* index tuples of the writes: it
+    searches for two execution instances of the instruction that differ in at
+    least one concurrent iname whose concurrency applies to the array's
+    storage instance, but write the same logical element. Subscripts that
+    are not quasi-affine (e.g. data-dependent) are over-approximated and
+    reported as possible write races.
+
+    Distinct arrays sharing a ``base_storage`` that are written by the same
+    instruction are conservatively assumed to overlap.
+
+    Races are reported as :class:`~loopy.diagnostic.WriteRaceConditionWarning`
+    with the warning id ``write_race(<insn_id>)``.
     """
     from loopy.kernel.data import ConcurrentTag
 
-    def iname_has_single_iteration(iname: str) -> bool:
-        try:
-            if kernel.get_constant_iname_length(iname) == 1:
-                return True
-        except nisl.Error:
-            pass
-        return False
+    temp_to_base_storage = kernel.get_temporary_to_base_storage_map()
 
     for insn in kernel.instructions:
-        for assignee_name, assignee_indices in zip(
+        var_to_assignees: dict[str, list[Expression]] = {}
+        for assignee_name, assignee_indices, assignee in zip(
                 insn.assignee_var_names(),
-                insn.assignee_subscript_deps(), strict=True):
+                insn.assignee_subscript_deps(),
+                insn.assignees, strict=True):
             assignee_inames = assignee_indices & kernel.all_inames()
             if not assignee_inames <= insn.within_inames:
                 raise LoopyError(
@@ -634,37 +821,61 @@ def check_for_write_races(kernel: LoopKernel) -> None:
                         "iname that the instruction does not depend on"
                         % insn.id)
 
-            if assignee_name in kernel.arg_dict:
-                # Any concurrent tags that are not depended upon by the assignee
-                # will cause write races.
-
-                raceable_parallel_insn_inames = {
-                    iname for iname in insn.within_inames
-                    if kernel.iname_tags_of_type(iname, ConcurrentTag)
-                    and not iname_has_single_iteration(iname)}
-
-            elif assignee_name in kernel.temporary_variables:
-                temp_var = kernel.temporary_variables[assignee_name]
-                raceable_parallel_insn_inames = {
-                        iname for iname in insn.within_inames
-                        if any(_is_racing_iname_tag(temp_var, tag)
-                            for tag in kernel.iname_tags(iname))
-                        and not iname_has_single_iteration(iname)}
-
-            else:
+            if (assignee_name not in kernel.arg_dict
+                    and assignee_name not in kernel.temporary_variables):
                 raise LoopyError("invalid assignee name in instruction '%s'"
                         % insn.id)
 
-            race_inames = \
-                    raceable_parallel_insn_inames - assignee_inames
+            var_to_assignees.setdefault(assignee_name, []).append(assignee)
 
-            if race_inames:
+        for var_name, assignees in var_to_assignees.items():
+            result = _find_write_race(kernel, insn, var_name, assignees)
+            if result is None:
+                continue
+
+            if result.exact:
                 warn_with_kernel(kernel, "write_race(%s)" % insn.id,
                         "instruction '%s' contains a write race: "
-                        "instruction will be run across parallel iname(s) "
-                        "'%s', which is/are not referenced in the lhs index"
-                        % (insn.id, ",".join(race_inames)),
+                        "instances of the instruction that differ in the "
+                        "parallel iname(s) '%s' write the same element of '%s'"
+                        % (insn.id, ",".join(sorted(result.racing_inames)),
+                           var_name),
                         WriteRaceConditionWarning)
+            else:
+                warn_with_kernel(kernel, "write_race(%s)" % insn.id,
+                        "instruction '%s' may contain a write race: "
+                        "the index of its write to '%s' is not quasi-affine, "
+                        "so it could not be shown that instances of the "
+                        "instruction that differ in the parallel iname(s) "
+                        "'%s' write distinct elements"
+                        % (insn.id, var_name,
+                           ",".join(sorted(result.racing_inames))),
+                        WriteRaceConditionWarning)
+
+        # {{{ base storage aliases: conservatively overlapping
+
+        base_to_names: dict[str, set[str]] = {}
+        for var_name in var_to_assignees:
+            if var_name in temp_to_base_storage:
+                base_to_names.setdefault(
+                        temp_to_base_storage[var_name], set()).add(var_name)
+
+        for base_name, names in base_to_names.items():
+            if len(names) < 2:
+                continue
+            if any(kernel.iname_tags_of_type(iname, ConcurrentTag)
+                   for iname in insn.within_inames):
+                warn_with_kernel(kernel, "write_race(%s)" % insn.id,
+                        "instruction '%s' may contain a write race: "
+                        "it writes the variables '%s', which share the "
+                        "base storage '%s' and are conservatively assumed "
+                        "to overlap, from parallel inames"
+                        % (insn.id, ", ".join(sorted(names)), base_name),
+                        WriteRaceConditionWarning)
+
+        # }}}
+
+# }}}
 
 
 @check_each_kernel
@@ -719,6 +930,34 @@ def _mark_variables_from_caller(expr: ArithmeticExpression):
     assert is_arithmetic_expression(res)
     return res
 
+
+def _two_phase_rename(obj, renames):
+    renames = [(old, new) for old, new in renames if old != new]
+    if not renames:
+        return obj
+    tmp = [(old, f"_lpy_tmp_ren_{i}") for i, (old, _) in enumerate(renames)]
+    obj = obj.rename_dims(tmp)
+    return obj.rename_dims([(f"_lpy_tmp_ren_{i}", new)
+                            for i, (_, new) in enumerate(renames)])
+
+
+def _rename_shape_to_storage_names(
+            shape: nisl.Set, axis_names: Sequence[str]) -> nisl.Set:
+    """Rename the set dimensions of *shape* (named *axis_names*) to the
+    storage axis names used by :func:`loopy.symbolic.get_access_map`."""
+    from loopy.symbolic import get_default_shape_axis_name
+    return _two_phase_rename(shape, [
+        (name, get_default_shape_axis_name(i))
+        for i, name in enumerate(axis_names)])
+
+
+def _rename_storage_names_to_axis_names(
+            access_range: nisl.Set, axis_names: Sequence[str]) -> nisl.Set:
+    from loopy.symbolic import get_default_shape_axis_name
+    return _two_phase_rename(access_range, [
+        (get_default_shape_axis_name(i), name)
+        for i, name in enumerate(axis_names)])
+
 # }}}
 
 
@@ -750,74 +989,83 @@ class _AccessCheckMapper(WalkMapper[[nisl.Set, str]]):
         from pymbolic.primitives import Variable
         assert isinstance(expr.aggregate, Variable)
 
-        shape = None
         var_name = expr.aggregate.name
         if var_name in self.kernel.arg_dict:
-            arg = self.kernel.arg_dict[var_name]
-            shape = arg.shape
+            ary = self.kernel.arg_dict[var_name]
         elif var_name in self.kernel.temporary_variables:
-            tv = self.kernel.temporary_variables[var_name]
-            shape = tv.shape
+            ary = self.kernel.temporary_variables[var_name]
+        else:
+            return
 
-        if shape is not None:
-            assert isinstance(shape, tuple)
-            subscript = expr.index_tuple
+        if not isinstance(ary, ArrayBase):
+            return
 
-            from loopy.symbolic import get_dependencies
+        array = ary.array
+        if array.shape is auto or array.axis_order is auto:
+            # shape not (yet) known: nothing to check against
+            return
 
-            available_vars = domain.space.names
-            shape_deps: set[str] = set()
-            for shape_axis in shape:
-                shape_deps.update(get_dependencies(shape_axis))
+        if array.is_unchecked:
+            # universe shape: every access is in bounds
+            return
 
-            if get_dependencies(subscript) - available_vars:
+        shape = cast("nisl.Set", array.shape)
+        subscript = expr.index_tuple
+
+        if len(subscript) != array.num_axes:
+            raise LoopyError("subscript to '%s' in '%s' has the wrong "
+                    "number of indices (got: %d, expected: %d)" % (
+                        expr.aggregate.name, expr,
+                        len(subscript), array.num_axes))
+
+        from loopy.symbolic import get_dependencies
+
+        available_vars = domain.space.names
+
+        if get_dependencies(subscript) - available_vars:
+            # index depends on data (or on names unknown to the domain)
+            return
+
+        # A shape may depend on kernel parameters (e.g. value args) that
+        # are not part of the instruction's domain, because the
+        # parameter only appears in the shape and not in any expression.
+        # If all such missing parameters are (read-only) value args of the
+        # kernel, add them to the domain as (free) parameters so that the
+        # access range can be checked against the shape. Any other missing
+        # dependency (e.g. a temporary) is data-dependent => can't check.
+        missing_shape_vars = set(shape.space.param_names) - available_vars
+        if missing_shape_vars:
+            from loopy.kernel.data import ValueArg
+
+            value_arg_names = {arg.name for arg in self.kernel.args
+                    if isinstance(arg, ValueArg)
+                    and arg.name not in self.kernel.get_written_variables()}
+            if not missing_shape_vars <= value_arg_names:
                 return
 
-            # A shape may depend on kernel parameters (e.g. value args) that
-            # are not part of the instruction's domain, because the
-            # parameter only appears in the shape and not in any expression.
-            # If all such missing parameters are (read-only) value args of the
-            # kernel, add them to the domain as (free) parameters so that the
-            # access range can be checked against the shape. Any other missing
-            # dependency (e.g. a temporary) is data-dependent => can't check.
-            missing_shape_vars = shape_deps - available_vars
-            if missing_shape_vars:
-                from loopy.kernel.data import ValueArg
+            domain = domain.add_dims(
+                    DimType.param, sorted(missing_shape_vars))
 
-                value_arg_names = {arg.name for arg in self.kernel.args
-                        if isinstance(arg, ValueArg)
-                        and arg.name not in self.kernel.get_written_variables()}
-                if not missing_shape_vars <= value_arg_names:
-                    return
+        access_range = self._get_access_range(domain, subscript)
+        if access_range is None:
+            # Likely: index was non-affine, nothing we can do.
+            return
 
-                domain = domain.add_dims(
-                        DimType.param, sorted(missing_shape_vars))
+        shape_in_storage_names = _rename_shape_to_storage_names(
+                shape, array.axis_names)
 
-            if len(subscript) != len(shape):
-                raise LoopyError("subscript to '%s' in '%s' has the wrong "
-                        "number of indices (got: %d, expected: %d)" % (
-                            expr.aggregate.name, expr,
-                            len(subscript), len(shape)))
-
-            access_range = self._get_access_range(domain, subscript)
-            if access_range is None:
-                # Likely: index was non-affine, nothing we can do.
-                return
-
-            shape_domain = access_range.universe_like_me()
-            v = shape_domain.var_pw_affs
-            stor_ax_names = get_access_map_storage_names(access_range)
-            for idim, shape_axis in enumerate(shape):
-                shape_domain = shape_domain & (
-                    v[stor_ax_names[idim]].where(">=", v[0])
-                    & v[stor_ax_names[idim]].where("<", pwaff_from_expr(v, shape_axis))
-                )
-
-            if not access_range <= shape_domain:
-                raise LoopyIndexError("'%s' in instruction '%s' "
-                        "accesses out-of-bounds array element (could not"
-                        " establish '%s' is a subset of '%s')."
-                        % (expr, insn_id, access_range, shape_domain))
+        if not access_range <= shape_in_storage_names:
+            access_range_in_axis_names = _rename_storage_names_to_axis_names(
+                    access_range, array.axis_names)
+            raise LoopyIndexError(
+                    f"'{expr}' in instruction '{insn_id}' accesses "
+                    f"out-of-bounds elements of array '{var_name}': could not "
+                    f"establish that the access range "
+                    f"'{access_range_in_axis_names}' (under the instruction "
+                    "domain and kernel assumptions) is a subset of the shape "
+                    f"'{shape}' (axes: {', '.join(array.axis_names)}). "
+                    "Out-of-bounds part: "
+                    f"'{access_range_in_axis_names - shape}'.")
 
     @override
     def map_if(self, expr: p. If, domain: nisl.Set, insn_id: str):
@@ -1319,7 +1567,6 @@ def pre_schedule_checks(t_unit: TranslationUnit) -> None:
         check_for_integer_subscript_indices(t_unit)
 
         check_functions_are_resolved(t_unit)
-        check_separated_array_consistency(t_unit)
         check_offsets_and_dim_tags(t_unit)
         # Ordering restriction:
         # check_sub_array_ref_inames_not_within_or_redn_inames should be done
@@ -1555,26 +1802,53 @@ def check_that_atomic_ops_are_used_exactly_on_atomic_arrays(
 def check_that_temporaries_are_defined_in_subkernels_where_used(
             kernel: LoopKernel
         ) -> None:
-    from loopy.kernel.data import AddressSpace
+    """Check that no value of local or private storage needs to survive the
+    boundary between generated subkernels.
+
+    :attr:`~loopy.kernel.layout.StorageKind.LOCAL_MEMORY` and
+    :attr:`~loopy.kernel.layout.StorageKind.PRIVATE_MEMORY` instances
+    physically cannot survive a launch boundary, so such a value requires an
+    explicit save/reload transformation
+    (:func:`loopy.save_and_reload_temporaries`) or is rejected. Two
+    criteria are applied:
+
+    - a local/private temporary read, but not written, in a subkernel (or
+      whose aliases are not written there) is rejected;
+    - a local/private temporary whose value is live across a subkernel
+      boundary according to schedule-aware liveness
+      (:func:`loopy.schedule.liveness.get_temporaries_live_across_subkernel_boundaries`,
+      assuming that unpredicated writes define the whole temporary) is
+      rejected. This catches e.g. a read preceding the write within the
+      subkernel.
+
+    :attr:`~loopy.kernel.layout.StorageKind.GLOBAL_BUFFER` temporaries are
+    Loopy-owned and host-allocated, so they persist across boundaries.
+    """
+    from loopy.diagnostic import MissingDefinitionError
+    from loopy.kernel.layout import StorageKind
     from loopy.kernel.tools import get_subkernels
+    from loopy.schedule.liveness import (
+        get_storage_kind,
+        get_temporaries_live_across_subkernel_boundaries,
+    )
+    from loopy.schedule.tools import (
+        temporaries_read_in_subkernel,
+        temporaries_written_in_subkernel,
+    )
+
+    instance_local_kinds = (StorageKind.LOCAL_MEMORY, StorageKind.PRIVATE_MEMORY)
 
     globally_defined_base_storage = set()
 
     for subkernel in get_subkernels(kernel):
         locally_defined_base_storage = set()
 
-        from loopy.schedule.tools import (
-            temporaries_read_in_subkernel,
-            temporaries_written_in_subkernel,
-        )
-
         for temporary in temporaries_written_in_subkernel(kernel, subkernel):
             tval = kernel.temporary_variables[temporary]
             if tval.base_storage is not None:
-                if tval.address_space in (AddressSpace.PRIVATE, AddressSpace.LOCAL):
+                if get_storage_kind(tval) in instance_local_kinds:
                     locally_defined_base_storage.add(tval.base_storage)
                 else:
-                    assert tval.address_space == AddressSpace.GLOBAL
                     globally_defined_base_storage.add(tval.base_storage)
 
         for temporary in (
@@ -1589,18 +1863,35 @@ def check_that_temporaries_are_defined_in_subkernels_where_used(
             if tval.base_storage is not None:
                 if tval.base_storage not in (locally_defined_base_storage
                                              | globally_defined_base_storage):
-                    from loopy.diagnostic import MissingDefinitionError
                     raise MissingDefinitionError("temporary variable '%s' gets "
                             "used in subkernel '%s' and neither it nor its "
                             "aliases have a definition" % (temporary, subkernel))
                 continue
 
-            if tval.address_space in (AddressSpace.PRIVATE, AddressSpace.LOCAL):
-                from loopy.diagnostic import MissingDefinitionError
+            if get_storage_kind(tval) in instance_local_kinds:
                 raise MissingDefinitionError("temporary variable '%s' gets used "
                         "in subkernel '%s' without a definition (maybe you forgot "
                         "to call loopy.save_and_reload_temporaries?)"
                         % (temporary, subkernel))
+
+    for temporary in sorted(get_temporaries_live_across_subkernel_boundaries(
+            kernel, assume_full_writes=True)):
+        tval = kernel.temporary_variables[temporary]
+        if tval.initializer is not None or tval.base_storage is not None:
+            # Aliased storage is checked above, on the level of base storage.
+            continue
+
+        kind = get_storage_kind(tval)
+        if kind in instance_local_kinds:
+            raise MissingDefinitionError(
+                    f"temporary variable '{temporary}' has storage kind "
+                    f"{kind.name}, whose instances cannot survive the boundary "
+                    "between generated subkernels, but its value may be "
+                    "live across such a boundary (it may be read in a "
+                    "subkernel before being written there, after being "
+                    "written in an earlier subkernel or loop iteration). "
+                    "Use loopy.save_and_reload_temporaries, or make the "
+                    "temporary global.")
 
 # }}}
 
@@ -1634,6 +1925,7 @@ def check_that_shapes_and_strides_are_arguments(kernel: LoopKernel) -> None:
     import loopy as lp
     from loopy.kernel.array import ArrayBase, FixedStrideArrayDimTag
     from loopy.kernel.data import ValueArg
+    from loopy.kernel.shape import shape_depends_on
     from loopy.symbolic import get_dependencies
 
     integer_arg_names = {
@@ -1642,18 +1934,29 @@ def check_that_shapes_and_strides_are_arguments(kernel: LoopKernel) -> None:
             if isinstance(arg, ValueArg)
             and not_none(arg.dtype).is_integral()}
 
+    written_vars = kernel.get_written_variables()
+
     for arg in kernel.args:
         if isinstance(arg, ArrayBase):
-            if isinstance(arg.shape, tuple):
-                shape_deps: set[str] = set()
-                for shape_axis in arg.shape:
-                    if shape_axis is not None:
-                        shape_deps.update(get_dependencies(shape_axis))
+            # Externally visible shape parameters must be integral,
+            # read-only value arguments.
+            shape_deps = set(shape_depends_on(arg.array.shape))
 
-                if not shape_deps <= integer_arg_names:
-                    raise LoopyError("'%s' has a shape that depends on "
-                            "non-argument(s): %s" % (
-                                arg.name, ", ".join(shape_deps-integer_arg_names)))
+            if not shape_deps <= integer_arg_names:
+                raise LoopyError(
+                        f"array argument '{arg.name}' has a shape "
+                        f"('{arg.array.stringify_shape()}') that depends on "
+                        "name(s) that are not integral value arguments: "
+                        f"{', '.join(sorted(shape_deps - integer_arg_names))}")
+
+            written_shape_deps = shape_deps & written_vars
+            if written_shape_deps:
+                raise LoopyError(
+                        f"array argument '{arg.name}' has a shape "
+                        f"('{arg.array.stringify_shape()}') that depends on "
+                        "value argument(s) written by the kernel: "
+                        f"{', '.join(sorted(written_shape_deps))}. "
+                        "Shape parameters must be read-only.")
 
             if arg.dim_tags is None:
                 continue
@@ -1663,7 +1966,10 @@ def check_that_shapes_and_strides_are_arguments(kernel: LoopKernel) -> None:
                     if dim_tag.stride is lp.auto:
                         continue
 
-                    deps = get_dependencies(dim_tag.stride)
+                    # (Logical axis names may occur in per-object strides
+                    # of separate arrays.)
+                    deps = (get_dependencies(dim_tag.stride)
+                            - set(arg.array.axis_names))
                     if not deps <= integer_arg_names:
                         raise LoopyError("'%s' has a stride that depends on "
                                 "non-argument(s): %s" % (

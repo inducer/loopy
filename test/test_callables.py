@@ -1519,7 +1519,9 @@ def test_inline_constant_access():
             g[1] = 2*e[1] + 3*f[1] {dep=a}
             """, name="linear_combo")
     parent_knl = lp.make_kernel(
-            ["{[j]:0<=j<n}", "{[i]:0<=i<n}"],
+            # (The swept iname 'i' must stay within the first axis of x, y,
+            # and z: out-of-bounds sub-array references are an error.)
+            ["{[j]:0<=j<n}", "{[i]:0<=i<3}"],
             """
             [i]: z[i, j] = linear_combo([i]: x[i, j], [i]: y[i,j])
             """,

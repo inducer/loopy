@@ -29,7 +29,7 @@ from functools import reduce
 from typing import TYPE_CHECKING, cast
 
 import numpy as np
-from typing_extensions import Never, override
+from typing_extensions import override
 
 import pymbolic.primitives as p
 from cgen import Collection, Const, Declarator, Generable
@@ -64,6 +64,7 @@ if TYPE_CHECKING:
     from loopy.expression import TypeContext
     from loopy.kernel import LoopKernel
     from loopy.kernel.instruction import Assignment
+    from loopy.kernel.layout import LoweredAccess
     from loopy.schedule import CallKernel
     from loopy.target.c.compyte.dtypes import DTypeRegistry
     from loopy.types import LoopyType
@@ -85,15 +86,14 @@ class IsVaryingMapper(CombineMapper[bool, []]):
     def map_constant(self, expr):
         return False
 
-    def map_group_hw_index(self, expr: GroupHardwareAxisIndex) -> Never:
-        # These only exist for a brief blip in time inside the expr-to-cexpr
-        # mapper. We should never see them.
-        raise AssertionError()
+    def map_group_hw_index(self, expr: GroupHardwareAxisIndex) -> bool:
+        # May occur as storage-instance indices of private/local
+        # temporaries (see loopy.make_storage_instances_explicit).
+        return False
 
-    def map_local_hw_index(self, expr: LocalHardwareAxisIndex) -> Never:
-        # These only exist for a brief blip in time inside the expr-to-cexpr
-        # mapper. We should never see them.
-        raise AssertionError()
+    def map_local_hw_index(self, expr: LocalHardwareAxisIndex) -> bool:
+        # The program instance is the local ID.
+        return True
 
     def map_variable(self, expr: p.Variable) -> bool:
         iname = self.kernel.inames.get(expr.name)
@@ -108,6 +108,26 @@ class IsVaryingMapper(CombineMapper[bool, []]):
 
 
 # {{{ expression mapper
+
+def _linear_subscript_and_lane(lowered: LoweredAccess
+                               ) -> tuple[ArithmeticExpression, int | None]:
+    """Split a lowered access into its linear element index and, for a
+    scalar vector access, its lane."""
+    from loopy.kernel.layout import (
+        LinearCoordinate,
+        ScalarLane,
+        VectorCoordinate,
+    )
+    coord = lowered.coordinate
+    lane = None
+    if isinstance(coord, VectorCoordinate):
+        if isinstance(coord.selection, ScalarLane):
+            lane = coord.selection.lane
+        coord = coord.child
+    if not isinstance(coord, LinearCoordinate):
+        raise LoopyError(f"ISPC: unsupported access to '{lowered.storage.name}'")
+    return coord.element_index, lane
+
 
 class ExprToISPCExprMapper(ExpressionToCExpressionMapper):
     def _get_index_ctype(self):
@@ -159,7 +179,8 @@ class ExprToISPCExprMapper(ExpressionToCExpressionMapper):
     def map_variable(self, expr: p.Variable, type_context: TypeContext):
         tv = self.kernel.temporary_variables.get(expr.name)
 
-        if tv is not None and tv.address_space == AddressSpace.PRIVATE:
+        from loopy.kernel.array import storage_address_space
+        if tv is not None and storage_address_space(tv) == AddressSpace.PRIVATE:
             # FIXME: This is a pretty coarse way of deciding what
             # private temporaries get duplicated. Refine? (See also
             # below in decl generation)
@@ -175,34 +196,38 @@ class ExprToISPCExprMapper(ExpressionToCExpressionMapper):
 
     @override
     def map_subscript(self, expr: p.Subscript, type_context: TypeContext):
+        from loopy.kernel.array import storage_address_space
         from loopy.kernel.data import TemporaryVariable
 
         ary = self.find_array(expr)
 
         if (isinstance(ary, TemporaryVariable)
-                and ary.address_space == AddressSpace.PRIVATE):
+                and storage_address_space(ary) == AddressSpace.PRIVATE):
+            # The private storage instance is the ISPC program instance:
+            # private temporaries are declared with a program-instance
+            # (lane) axis, selected by programIndex. The explicit instance
+            # indices (if any) are dropped by the instanced layout.
             # generate access code for access to private-index temporaries
 
             _gsize, lsize = self.kernel.get_grid_size_upper_bounds_as_exprs(
                     self.codegen_state.callables_table)
             if lsize:
                 lsize, = lsize
-                from pymbolic import evaluate
 
-                from loopy.kernel.array import get_access_info
+                lowered = self.lower_access(ary, expr.index_tuple)
+                subscript, lane = _linear_subscript_and_lane(lowered)
+                from loopy.typing import is_integer
+                if is_integer(subscript) and subscript == 0:
+                    # e.g. a scalar
+                    result = var(lowered.storage.name)[var("programIndex")]
+                else:
+                    result = var(lowered.storage.name)[
+                            var("programIndex")
+                            + self.rec_arith(lsize*subscript, "i")]
 
-                assert p.is_arithmetic_expression(expr.index)
-                access_info = get_access_info(self.kernel, ary, expr.index,
-                    lambda expr: evaluate(expr, self.codegen_state.var_subst_map),
-                    self.codegen_state.vectorization_info)
-
-                subscript, = access_info.subscripts
-                result = var(access_info.array_name)[
-                        var("programIndex") + self.rec_arith(lsize*subscript, "i")]
-
-                if access_info.vector_index is not None:
+                if lane is not None:
                     return self.kernel.target.add_vector_access(
-                        result, access_info.vector_index)
+                        result, lane)
                 else:
                     return result
 
@@ -441,13 +466,16 @@ class ISPCASTBuilder(CFamilyASTBuilder):
     def get_temporary_var_declarator(self,
             codegen_state: CodeGenerationState,
             temp_var: TemporaryVariable) -> Declarator:
+        from loopy.kernel.array import per_instance_array, storage_address_space
+        address_space = storage_address_space(temp_var)
+        temp_var = per_instance_array(temp_var)
         temp_var_decl = self.get_array_base_declarator(temp_var)
 
         shape = temp_var.shape
 
         assert isinstance(shape, tuple)
 
-        if temp_var.address_space == AddressSpace.PRIVATE:
+        if address_space == AddressSpace.PRIVATE:
             # FIXME: This is a pretty coarse way of deciding what
             # private temporaries get duplicated. Refine? (See also
             # above in expr to code mapper)
@@ -503,9 +531,7 @@ class ISPCASTBuilder(CFamilyASTBuilder):
         if UseStreamingStoreTag() in insn.tags:
             ary = ecm.find_array(lhs)
 
-            from pymbolic import evaluate
-
-            from loopy.kernel.array import get_access_info
+            from loopy.kernel.array import lower_array_access
             from loopy.symbolic import simplify_using_aff
 
             if not isinstance(lhs, p.Subscript):
@@ -520,18 +546,15 @@ class ISPCASTBuilder(CFamilyASTBuilder):
                     simplify_using_aff(kernel, cast("ArithmeticExpression", idx))
                     for idx in lhs.index_tuple)
 
-            access_info = get_access_info(kernel, ary, index_tuple,
-                    lambda expr: cast("int",
-                                      evaluate(expr, codegen_state.var_subst_map)),
-                    codegen_state.vectorization_info)
+            lowered = lower_array_access(kernel, ary, index_tuple,
+                    codegen_state.implemented_domain,
+                    codegen_state.vectorization_info,
+                    var_subst_map=codegen_state.var_subst_map)
+            subscript, lane = _linear_subscript_and_lane(lowered)
 
             l0_inames = {
                 iname for iname in insn.within_inames
                 if kernel.inames[iname].tags_of_type(LocalInameTag)}
-
-            if len(access_info.subscripts) != 1:
-                raise LoopyError("streaming stores must have a subscript")
-            subscript, = access_info.subscripts
 
             if l0_inames:
                 l0_iname, = l0_inames
@@ -544,7 +567,7 @@ class ISPCASTBuilder(CFamilyASTBuilder):
                     SubstitutionMapper(make_subst_func({l0_iname: 0}))(subscript))
                 del l0_iname
 
-            if access_info.vector_index is not None:
+            if lane is not None:
                 raise LoopyError("streaming store may not use a short-vector "
                         "data type")
 
@@ -561,7 +584,7 @@ class ISPCASTBuilder(CFamilyASTBuilder):
             return Statement(
                     "streaming_store(%s + %s, %s)"
                     % (
-                        access_info.array_name,
+                        lowered.storage.name,
                         ecm(subscript, PREC_NONE, "i"),
                         rhs_code))
 

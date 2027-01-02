@@ -1254,8 +1254,23 @@ class LocalMemAccessCounter(MemAccessCounterBase):
         count_map = {}
         if name in self.knl.temporary_variables:
             array = self.knl.temporary_variables[name]
+            from loopy.kernel.array import (
+                per_instance_array,
+                storage_address_space,
+                strip_instance_indices,
+            )
             if isinstance(array, TemporaryVariable) and (
-                    array.address_space == AddressSpace.LOCAL):
+                    storage_address_space(array) == AddressSpace.LOCAL):
+                if index is not None:
+                    # Storage-instance indices (if any) do not contribute to
+                    # the per-instance access.
+                    index = strip_instance_indices(
+                            array,
+                            index if isinstance(index, tuple) else (index,))
+                    array = per_instance_array(array)
+                    if not index:
+                        index = None
+
                 if index is None:
                     # no subscript
                     count_map[MemAccess(
@@ -1264,8 +1279,6 @@ class LocalMemAccessCounter(MemAccessCounterBase):
                                 count_granularity=self.local_mem_count_granularity,
                                 kernel_name=self.knl.name)] = self.one
                     return self.new_poly_map(count_map)
-
-                array = self.knl.temporary_variables[name]
 
                 # could be tuple or scalar index
                 index_tuple = index
@@ -1337,9 +1350,10 @@ class GlobalMemAccessCounter(MemAccessCounterBase):
             array = self.knl.arg_dict[name]
         elif name in self.knl.temporary_variables:
             # This a temporary, but might have global address space
+            from loopy.kernel.array import storage_address_space
             from loopy.kernel.data import AddressSpace
             array = self.knl.temporary_variables[name]
-            if array.address_space != AddressSpace.GLOBAL:
+            if storage_address_space(array) != AddressSpace.GLOBAL:
                 # This temporary does not have global address space
                 return self.rec(expr.index)
             # This temporary has global address space

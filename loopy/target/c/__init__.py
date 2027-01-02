@@ -50,15 +50,20 @@ from pymbolic.mapper.stringifier import PREC_NONE
 from pytools import memoize_method
 
 from loopy.diagnostic import LoopyError, LoopyTypeError
-from loopy.kernel.array import ArrayBase, FixedStrideArrayDimTag
+from loopy.kernel.array import (
+    ArrayBase,
+    FixedStrideArrayDimTag,
+    per_instance_array,
+    storage_address_space,
+)
 from loopy.kernel.data import (
     AddressSpace,
     ArrayArg,
-    ConstantArg,
-    ImageArg,
     KernelArgument,
     TemporaryVariable,
     ValueArg,
+    is_constant_arg,
+    is_image_arg,
 )
 from loopy.kernel.function_interface import ScalarCallable
 from loopy.kernel.instruction import (
@@ -455,6 +460,9 @@ def generate_array_literal(
             array: ArrayBase,
             value: np.ndarray[Any, Any]
         ):
+    from loopy.kernel.array import per_instance_array
+    # The initializer describes one storage instance.
+    array = per_instance_array(array)
     data = generate_linearized_array(array, value)
 
     ecm = codegen_state.expression_to_code_mapper
@@ -985,7 +993,7 @@ class CFamilyASTBuilder(ASTBuilderBase[Generable]):
                     kernel.temporary_variables.values(),
                     key=lambda key_tv: key_tv.name):
 
-                if tv.address_space == AddressSpace.GLOBAL and (
+                if storage_address_space(tv) == AddressSpace.GLOBAL and (
                         tv.initializer is not None):
                     assert tv.read_only
 
@@ -1067,8 +1075,8 @@ class CFamilyASTBuilder(ASTBuilderBase[Generable]):
         with a user-provided :attr:`loopy.TemporaryVariable.base_storage`.
         """
         assert tv.base_storage is not None
-        assert isinstance(tv.address_space, AddressSpace)
-        ecm = codegen_state.expression_to_code_mapper
+        address_space = storage_address_space(tv)
+        assert isinstance(address_space, AddressSpace)
 
         cast_decl: Declarator = POD(self, tv.dtype, "")
         temp_var_decl: Declarator = POD(self, tv.dtype, tv.name)
@@ -1083,15 +1091,18 @@ class CFamilyASTBuilder(ASTBuilderBase[Generable]):
             ptrtype = _ConstRestrictPointer
 
         cast_decl = self.wrap_decl_for_address_space(
-                ptrtype(cast_decl), tv.address_space)
+                ptrtype(cast_decl), address_space)
         temp_var_decl = self.wrap_decl_for_address_space(
-                ptrtype(temp_var_decl), tv.address_space)
+                ptrtype(temp_var_decl), address_space)
 
         cast_tp, cast_d = cast_decl.get_decl_pair()
         return Initializer(
             temp_var_decl,
-            "({} {}) ({} + {})".format(
-                " ".join(cast_tp), cast_d, tv.base_storage, ecm(tv.offset)
+            # The temporary's offset into its base storage is part of the
+            # element index produced by its layout, so the pointer is
+            # declared to point at the start of the base storage.
+            "({} {}) ({})".format(
+                " ".join(cast_tp), cast_d, tv.base_storage
             ),
         )
 
@@ -1128,7 +1139,7 @@ class CFamilyASTBuilder(ASTBuilderBase[Generable]):
             if not tv.base_storage:
                 # global temp vars are mapped to arguments or global
                 # declarations, no need to declare locally.
-                if tv.address_space != AddressSpace.GLOBAL:
+                if storage_address_space(tv) != AddressSpace.GLOBAL:
                     decl = self.get_temporary_var_declarator(codegen_state, tv)
 
                     if tv.initializer is not None:
@@ -1242,7 +1253,7 @@ class CFamilyASTBuilder(ASTBuilderBase[Generable]):
 
         return arg_decl
 
-    def get_constant_arg_declarator(self, arg: ConstantArg) -> Declarator:
+    def get_constant_arg_declarator(self, arg: ArrayArg) -> Declarator:
         from cgen import RestrictPointer
         return Const(self.wrap_decl_for_address_space(
             RestrictPointer(
@@ -1267,7 +1278,7 @@ class CFamilyASTBuilder(ASTBuilderBase[Generable]):
                     "non-global temporary")
 
     def get_image_arg_declarator(
-            self, arg: ImageArg, is_written: bool) -> Declarator:
+            self, arg: ArrayArg, is_written: bool) -> Declarator:
         raise NotImplementedError()
 
     def arg_to_cgen_declarator(
@@ -1277,19 +1288,22 @@ class CFamilyASTBuilder(ASTBuilderBase[Generable]):
             assert not is_written
             return self.get_value_arg_declarator(
                     passed_name, kernel.index_dtype, is_written)
-        var_descr = kernel.get_var_descriptor(passed_name)
+        # (Storage objects of separate arrays are expanded here, at
+        # signature generation time.)
+        from loopy.kernel.array import get_abi_var_descriptor
+        var_descr = get_abi_var_descriptor(kernel, passed_name)
         if isinstance(var_descr, ValueArg):
             assert var_descr.dtype is not None
             return self.get_value_arg_declarator(
                     var_descr.name, var_descr.dtype, is_written)
+        elif is_constant_arg(var_descr):
+            return self.get_constant_arg_declarator(var_descr)
+        elif is_image_arg(var_descr):
+            return self.get_image_arg_declarator(var_descr, is_written)
         elif isinstance(var_descr, ArrayArg):
             return self.get_array_arg_declarator(var_descr, is_written)
         elif isinstance(var_descr, TemporaryVariable):
             return self.get_temporary_arg_decl(var_descr, is_written)
-        elif isinstance(var_descr, ConstantArg):
-            return self.get_constant_arg_declarator(var_descr)
-        elif isinstance(var_descr, ImageArg):
-            return self.get_image_arg_declarator(var_descr, is_written)
         else:
             raise ValueError(f"unexpected type of argument '{passed_name}': "
                     f"'{type(var_descr)}'")
@@ -1297,6 +1311,11 @@ class CFamilyASTBuilder(ASTBuilderBase[Generable]):
     def get_temporary_var_declarator(self,
             codegen_state: CodeGenerationState,
             temp_var: TemporaryVariable) -> Declarator:
+        # Declarations are per storage instance: the storage kind of an
+        # instanced layout determines the address space, and the child
+        # layout the per-instance allocation.
+        address_space = storage_address_space(temp_var)
+        temp_var = per_instance_array(temp_var)
         temp_var_decl = self.get_array_base_declarator(temp_var)
 
         if temp_var.storage_shape:
@@ -1322,9 +1341,8 @@ class CFamilyASTBuilder(ASTBuilderBase[Generable]):
             from cgen import AlignedAttribute
             temp_var_decl = AlignedAttribute(temp_var.alignment, temp_var_decl)
 
-        assert isinstance(temp_var.address_space, AddressSpace)
-        return self.wrap_decl_for_address_space(temp_var_decl,
-                temp_var.address_space)
+        assert isinstance(address_space, AddressSpace)
+        return self.wrap_decl_for_address_space(temp_var_decl, address_space)
 
     # }}}
 

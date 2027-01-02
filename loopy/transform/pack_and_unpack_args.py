@@ -40,7 +40,7 @@ from loopy.kernel.function_interface import (
 from loopy.kernel.instruction import CallInstruction
 from loopy.symbolic import SubArrayRef, pwaff_from_expr
 from loopy.translation_unit import TranslationUnit
-from loopy.typing import not_none
+from loopy.typing import auto, not_none
 
 
 if TYPE_CHECKING:
@@ -49,6 +49,7 @@ if TYPE_CHECKING:
     from pymbolic.typing import Expression
 
     from loopy.kernel.data import KernelArgument
+    from loopy.kernel.layout import ArrayLayout
     from loopy.translation_unit import CallablesTable
 
 
@@ -220,11 +221,24 @@ def pack_and_unpack_args_for_call_for_single_kernel(kernel: LoopKernel,
                 arg_desc = cast(
                                 "ArrayArgDescriptor",
                                 in_knl_callable.arg_id_to_descr[arg_id])
+                from loopy.kernel.array import ArrayBase
+                from loopy.kernel.layout import SeparateLayout, layout_find
+                assert isinstance(arg_in_caller, ArrayBase)
+                if any(lay is not auto
+                       and layout_find(cast("ArrayLayout", lay), SeparateLayout)
+                       for lay in [arg_in_caller.array.layout,
+                                   arg_desc.array.layout]):
+                    raise LoopyError(f"packing of separate array '{arg}' "
+                                     "is not supported")
+                callee_shape = arg_desc.array.rectangular_shape()
+                callee_strides = arg_desc.array.linear_strides()
+                caller_strides = arg_in_caller.array.linear_strides()
+
                 pack_tmp = TemporaryVariable(
                     name=pack_name,
                     dtype=arg_in_caller.dtype,
                     dim_tags=arg_desc.dim_tags,
-                    shape=arg_desc.shape,
+                    shape=callee_shape,
                     address_space=AddressSpace.PRIVATE,
                 )
 
@@ -241,16 +255,16 @@ def pack_and_unpack_args_for_call_for_single_kernel(kernel: LoopKernel,
                 from loopy.symbolic import simplify_via_aff
 
                 flatten_index = simplify_via_aff(
-                        sum(dim_tag.stride*idx for dim_tag, idx in
+                        sum(stride*idx for stride, idx in
                         zip(
-                            not_none(arg_in_caller.dim_tags),
+                            caller_strides,
                             p.subscript.index_tuple,
                             strict=True)))
 
                 new_indices: list[Expression] = []
-                for dim_tag in not_none(arg_desc.dim_tags):
-                    ind = flatten_index // dim_tag.stride
-                    flatten_index -= (dim_tag.stride * ind)
+                for stride in callee_strides:
+                    ind = flatten_index // stride
+                    flatten_index -= (stride * ind)
                     new_indices.append(ind)
 
                 new_indices_tup = EmptyOK(
@@ -296,7 +310,7 @@ def pack_and_unpack_args_for_call_for_single_kernel(kernel: LoopKernel,
 
                 updated_swept_inames = [
                     var(vng("i_packsweep_"+arg))
-                    for _ in not_none(arg_desc.shape)
+                    for _ in callee_shape
                 ]
 
                 space = nisl.Space.from_names(

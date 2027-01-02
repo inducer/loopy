@@ -24,7 +24,7 @@ THE SOFTWARE.
 """
 
 import re
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
@@ -34,13 +34,12 @@ from typing import (
     TypeVar,
     cast,
 )
-from warnings import warn
 
 from typing_extensions import Self
 
 from pymbolic import Expression
 from pymbolic.primitives import Variable, is_arithmetic_expression
-from pytools import ImmutableRecord
+from pytools import ImmutableRecord, memoize_on_first_arg
 from pytools.tag import Tag, Taggable
 
 from loopy.diagnostic import LoopyError
@@ -50,13 +49,21 @@ from loopy.typing import ShapeType, auto, is_integer
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Collection, Mapping
 
+    import namedisl as nisl
     from pymbolic import ArithmeticExpression
 
     from loopy.codegen import VectorizationInfo
     from loopy.kernel import LoopKernel
+    from loopy.kernel.array_value import Array
     from loopy.kernel.data import ArrayArg, TemporaryVariable
+    from loopy.kernel.layout import (
+        ArrayLayout,
+        InstancedLayout,
+        LoweredAccess,
+        SeparateLayout,
+    )
     from loopy.target import TargetBase
 
 T = TypeVar("T")
@@ -83,6 +90,30 @@ __doc__ = """
     See above.
 
 .. autofunction:: parse_array_dim_tags
+
+Access lowering
+^^^^^^^^^^^^^^^
+
+Code generators lower each array access through the array's layout
+(:attr:`loopy.kernel.array_value.Array.layout`) and dispatch on the resulting
+:class:`~loopy.kernel.layout.StorageReference` and coordinate variant.
+Offsets and origins are part of the terminal layout's element index and are
+not reapplied by code generators (nor by declarations of temporaries in
+base storage).
+
+.. autofunction:: lower_array_access
+.. autofunction:: get_separate_layout
+.. autofunction:: resolve_pending_separate_layout
+.. autofunction:: separate_object_names
+.. autofunction:: make_separate_object_arg
+.. autofunction:: expand_abi_names
+.. autofunction:: get_abi_var_descriptor
+.. autofunction:: get_access_domain
+.. autofunction:: check_current_instance
+.. autofunction:: get_instanced_layout
+.. autofunction:: per_instance_array
+.. autofunction:: strip_instance_indices
+.. autofunction:: storage_address_space
 """
 
 
@@ -596,7 +627,7 @@ def convert_computed_to_fixed_dim_tags(
                     assert stride_so_far is not None
                     stride_so_far = (
                             -(-stride_so_far // dim_tag.pad_to)
-                            * stride_so_far)
+                            * dim_tag.pad_to)
 
             elif isinstance(dim_tag, FixedStrideArrayDimTag):
                 stride_so_far = dim_tag.stride
@@ -657,10 +688,350 @@ def _parse_shape_or_strides(
     return tuple(parse_arith(xi) for xi in x_tup)
 
 
-class ArrayBase(ImmutableRecord, Taggable):
+@dataclass(frozen=True)
+class LegacyLayoutRequest:
+    """Legacy layout-related constructor input that could not yet be
+    converted into a layout, typically because the shape is not yet known.
+    Not canonical state: it is consumed as soon as the layout can be
+    constructed.
     """
+    dim_tags: tuple[ArrayDimImplementationTag, ...] | None = None
+    order: str | None = None
+    strides: Any = None
+    offset: Any = 0
+    storage_shape: tuple[ArithmeticExpression, ...] | None = None
+    base_indices: Any = None
+    is_image: bool = False
+    extents: tuple[ArithmeticExpression, ...] | None = None
+    """Legacy shape tuple, retained while the layout is pending, because
+    the logical shape set does not preserve extents of empty boxes."""
+
+    def map_exprs(self, mapper: Callable[[Expression], Expression]
+                  ) -> LegacyLayoutRequest:
+        def m(x: Any) -> Any:
+            if x is None or x is auto or isinstance(x, str):
+                return x
+            return mapper(x)
+
+        def mt(t: Any) -> Any:
+            if t is None or t is auto:
+                return t
+            return tuple(m(x) for x in t)
+
+        return LegacyLayoutRequest(
+                dim_tags=(None if self.dim_tags is None
+                          else tuple(t.map_expr(mapper) for t in self.dim_tags)),
+                order=self.order,
+                strides=mt(self.strides),
+                offset=m(self.offset),
+                storage_shape=mt(self.storage_shape),
+                base_indices=mt(self.base_indices),
+                is_image=self.is_image,
+                extents=mt(self.extents))
+
+    def depends_on(self) -> frozenset[str]:
+        from loopy.symbolic import get_dependencies
+        result: set[str] = set()
+        strides = self.strides if isinstance(self.strides, tuple) else ()
+        base_indices = (self.base_indices
+                        if isinstance(self.base_indices, tuple) else ())
+        for x in [self.offset, *strides, *(self.storage_shape or ()),
+                  *base_indices]:
+            if x is not None and x is not auto and not isinstance(x, str):
+                result |= get_dependencies(x)
+            elif isinstance(x, str):
+                result.add(x)
+        for t in self.dim_tags or ():
+            result |= {d if isinstance(d, str) else cast("Any", d).name
+                       for d in t.depends_on()}
+        return frozenset(result)
+
+
+def _requests_equal(a: LegacyLayoutRequest | None,
+                    b: LegacyLayoutRequest | None) -> bool:
+    from loopy.kernel.layout import _values_equal
+    return _values_equal(a, b)
+
+
+_LEGACY_ARRAY_KWARGS = frozenset({
+    "shape", "dim_tags", "offset", "dim_names", "strides", "order",
+    "storage_shape", "base_indices"})
+
+
+def _is_default_axis_names(names: Sequence[str]) -> bool:
+    from loopy.symbolic import get_default_shape_axis_name
+    return all(n == get_default_shape_axis_name(i) for i, n in enumerate(names))
+
+
+def build_array_from_legacy(
+            name: str,
+            shape: Any = None,
+            dim_tags: Any = None,
+            offset: Any = 0,
+            dim_names: Sequence[str] | None = None,
+            strides: Any = None,
+            order: str | None = None,
+            storage_shape: Any = None,
+            base_indices: Any = None,
+            is_image: bool = False,
+        ) -> tuple[Array, LegacyLayoutRequest | None]:
+    """Convert legacy array constructor arguments into an
+    :class:`~loopy.kernel.array_value.Array` and, if the layout cannot be
+    determined yet, a :class:`LegacyLayoutRequest`.
+    """
+    import namedisl as nisl
+
+    from loopy.kernel.array_value import Array, layout_from_dim_tags
+    from loopy.kernel.shape import (
+        canonicalize_shape,
+        make_shape,
+        make_shape_from_extents,
+        shape_box,
+    )
+    from loopy.symbolic import get_default_shape_axis_name
+
+    max_target_axes = 3 if is_image else 1
+    min_target_axes = 1 if is_image else 0
+
+    unchecked = False
+    if shape is None:
+        # Legacy 'no shape': an unchecked shape (universe set) of known rank.
+        unchecked = True
+
+    if isinstance(offset, str):
+        offset = Variable(offset)
+
+    strides_known = strides is not None and strides is not auto
+    if strides_known:
+        strides = _parse_shape_or_strides(strides)
+
+    # {{{ shape
+
+    set_shape: Any = None
+    extents: tuple[ArithmeticExpression, ...] | None = None
+    origins: tuple[ArithmeticExpression, ...] | None = None
+
+    if isinstance(shape, (nisl.Set, nisl.BasicSet)) or (
+            isinstance(shape, str) and "{" in shape):
+        set_shape, axis_order = make_shape(shape, dim_names)
+        assert set_shape is not auto
+        box = shape_box(set_shape, axis_order)
+        if box is not None:
+            origins = tuple(o for o, _ in box)
+            extents = tuple(e for _, e in box)
+        dim_names = axis_order
+    elif shape is not auto and shape is not None:
+        extents = cast("tuple[ArithmeticExpression, ...]",
+                       _parse_shape_or_strides(shape))
+        if any(e is None for e in extents):
+            from loopy.kernel.shape import ShapeConversionError
+            raise ShapeConversionError(
+                    f"array '{name}': a shape tuple entry of None is not "
+                    "supported; express unconstrained axes explicitly using a "
+                    "named set")
+
+    # }}}
+
+    # {{{ check dim_names
+
+    if dim_names is not None:
+        dim_names = tuple(dim_names)
+        if len(dim_names) != len(set(dim_names)):
+            raise LoopyError("dim_names are not unique")
+
+        for n in dim_names:
+            if not isinstance(n, str):
+                raise LoopyError("found non-string '%s' in dim_names"
+                        % type(n).__name__)
+
+    # }}}
+
+    if dim_tags is not None and strides_known:
+        raise TypeError("may not specify both strides and dim_tags")
+
+    if dim_tags is None and strides_known:
+        dim_tags = [FixedStrideArrayDimTag(s) for s in strides]
+        strides = None
+
+    if unchecked:
+        if dim_tags is not None:
+            n_unchecked = (len(dim_tags.split(",")) if isinstance(dim_tags, str)
+                           else len(dim_tags))
+        elif strides_known:
+            n_unchecked = len(strides)
+        elif dim_names is not None:
+            n_unchecked = len(dim_names)
+        else:
+            n_unchecked = 1
+        axis_order_u = (tuple(dim_names) if dim_names is not None
+                        else tuple(get_default_shape_axis_name(i)
+                                   for i in range(n_unchecked)))
+        set_shape = nisl.Set.universe(
+                nisl.Space.from_names(param=(), out=axis_order_u))
+        dim_names = axis_order_u
+        if n_unchecked == 1:
+            if dim_tags is None and not strides_known:
+                dim_tags = [FixedStrideArrayDimTag(1)]
+                order = None
+            elif dim_tags is not None and not strides_known:
+                parsed_u = parse_array_dim_tags(dim_tags, n_axes=1)
+                if isinstance(parsed_u[0], ComputedStrideArrayDimTag):
+                    dim_tags = [FixedStrideArrayDimTag(1)]
+
+    if dim_tags is not None:
+        n_axes = None
+        if extents is not None:
+            n_axes = len(extents)
+        elif set_shape is not None:
+            n_axes = len(cast("Sequence[str]", dim_names))
+        dim_tags = parse_array_dim_tags(dim_tags,
+                n_axes=n_axes,
+                use_increasing_target_axes=max_target_axes > 1,
+                dim_names=dim_names)
+
+    # {{{ determine number of user axes
+
+    num_user_axes = None
+    if extents is not None:
+        num_user_axes = len(extents)
+    elif set_shape is not None:
+        num_user_axes = len(cast("Sequence[str]", dim_names))
+    for dim_iterable in [dim_tags, dim_names]:
+        if dim_iterable is not None:
+            new_num_user_axes = len(dim_iterable)
+
+            if num_user_axes is None:
+                num_user_axes = new_num_user_axes
+            else:
+                if new_num_user_axes != num_user_axes:
+                    raise LoopyError(
+                        "contradictory values for number of dimensions of "
+                        f"array '{name}' from shape, strides, dim_tags, or "
+                        f"dim_names: got {new_num_user_axes} but expected "
+                        f"{num_user_axes}")
+
+    # }}}
+
+    if order is None and max_target_axes > 1:
+        order = "C"
+
+    if dim_tags is None and num_user_axes is not None and order is not None:
+        dim_tags = parse_array_dim_tags(num_user_axes*[order],
+                n_axes=num_user_axes,
+                use_increasing_target_axes=max_target_axes > 1,
+                dim_names=dim_names)
+
+    if dim_tags is not None:
+        order = None
+
+        target_axes = set()
+        for dim_tag in dim_tags:
+            if isinstance(dim_tag, _StrideArrayDimTagBase):
+                target_axes.add(dim_tag.target_axis)
+
+        if target_axes != set(range(len(target_axes))):
+            raise LoopyError("target axes for variable '%s' are non-"
+                    "contiguous" % name)
+
+        num_target_axes = len(target_axes)
+        if not (min_target_axes <= num_target_axes <= max_target_axes):
+            raise LoopyError("%s only supports between %d and %d target axes "
+                    "('%s' has %d)" % (
+                        "ImageArg" if is_image else "array",
+                        min_target_axes, max_target_axes, name,
+                        num_target_axes))
+
+        new_dim_tags = convert_computed_to_fixed_dim_tags(
+                name, num_user_axes, num_target_axes,
+                extents if extents is not None else auto, dim_tags)
+        if new_dim_tags is not None:
+            dim_tags = new_dim_tags
+        dim_tags = tuple(dim_tags)
+
+    # {{{ assemble
+
+    if num_user_axes is not None:
+        axis_order: tuple[str, ...] | type[auto] = (
+                tuple(dim_names) if dim_names is not None
+                else tuple(get_default_shape_axis_name(i)
+                           for i in range(num_user_axes)))
+    else:
+        axis_order = auto
+
+    if isinstance(base_indices, tuple) and extents is not None and origins is None:
+        origins = base_indices
+
+    if set_shape is None and extents is not None:
+        assert axis_order is not auto
+        set_shape = canonicalize_shape(
+                make_shape_from_extents(extents, axis_order, origins=origins),
+                axis_order)
+    if set_shape is None:
+        set_shape = auto
+
+    sep_nonconstant = (
+            dim_tags is not None and extents is not None
+            and any(isinstance(t, SeparateArrayArrayDimTag)
+                    and not is_integer(extents[i])
+                    for i, t in enumerate(dim_tags)))
+
+    layout: Any = None
+    if unchecked and dim_tags is not None and axis_order is not auto and not any(
+            isinstance(t, ComputedStrideArrayDimTag) for t in dim_tags):
+        layout = layout_from_dim_tags(
+                dim_tags, cast("tuple[str, ...]", axis_order), None,
+                offset=offset, is_image=is_image)
+    elif unchecked and dim_tags is None and order is not None and (
+            axis_order is not auto and len(cast("tuple[str, ...]", axis_order)) == 1):
+        layout = layout_from_dim_tags(
+                (FixedStrideArrayDimTag(1),), cast("tuple[str, ...]", axis_order),
+                None, offset=offset, is_image=is_image)
+    elif (dim_tags is not None and extents is not None
+            and axis_order is not auto and not sep_nonconstant):
+        if storage_shape is not None:
+            storage_shape = cast("tuple[ArithmeticExpression, ...]",
+                                 _parse_shape_or_strides(storage_shape))
+        layout = layout_from_dim_tags(
+                dim_tags, cast("tuple[str, ...]", axis_order), extents,
+                offset=offset, is_image=is_image,
+                storage_extents=storage_shape,
+                origins=origins)
+    elif (dim_tags is not None and set_shape is not auto and extents is None
+            and not unchecked):
+        raise LoopyError(
+                f"array '{name}': a non-box shape requires an explicit layout "
+                "(legacy dim tags/strides/order cannot describe its storage)")
+
+    if layout is not None:
+        result = Array(shape=set_shape, axis_order=axis_order, layout=layout)
+        result.validate(name)
+        return result, None
+
+    request = LegacyLayoutRequest(
+            dim_tags=dim_tags, order=order,
+            strides=strides if strides is auto else None,
+            offset=offset,
+            storage_shape=storage_shape,
+            base_indices=(base_indices if (base_indices is auto
+                                           or set_shape is auto) else None),
+            is_image=is_image,
+            extents=extents)
+    return Array(shape=set_shape, axis_order=axis_order, layout=auto), request
+
+    # }}}
+
+
+class ArrayBase(ImmutableRecord, Taggable):
+    """Common base of array-valued kernel arguments and temporaries.
+
+    An array *holds* an :class:`~loopy.kernel.array_value.Array` (its logical
+    shape and layout) in :attr:`array`. The remaining attributes describe its
+    role. The legacy attributes :attr:`shape`, :attr:`dim_tags`,
+    :attr:`offset` and :attr:`dim_names` are computed compatibility views.
+
     .. autoattribute:: name
     .. autoattribute:: dtype
+    .. autoattribute:: array
     .. autoattribute:: shape
     .. autoattribute:: dim_tags
     .. autoattribute:: offset
@@ -690,52 +1061,11 @@ class ArrayBase(ImmutableRecord, Taggable):
     cannot be performed without knowledge of the exact *dtype*.
     """
 
-    shape: ShapeType | type[auto] | None
-    """
-    May be one of the following:
+    array: Array
+    """The canonical logical shape and layout."""
 
-    * *None*. In this case, no shape is intended to be specified,
-      only the strides will be used to access the array. Bounds checking
-      will not be performed.
-
-    * :class:`loopy.auto`. The shape will be determined by finding the
-      access footprint.
-
-    * a tuple like like :attr:`numpy.ndarray.shape`.
-
-      Each entry of the tuple is also allowed to be a :mod:`pymbolic`
-      expression involving kernel parameters, or a (potentially-comma
-      separated) or a string that can be parsed to such an expression.
-
-      Any element of the shape tuple not used to compute strides
-      may be *None*.
-      """
-
-    dim_tags: Sequence[ArrayDimImplementationTag] | None
-    """See :ref:`data-dim-tags`.
-    """
-
-    offset: Expression | None
-    """Offset from the beginning of the buffer to the point from
-    which the strides are counted, in units of the :attr:`dtype`.
-    May be one of
-
-    * 0 or None
-    * a string (that is interpreted as an argument name).
-    * a pymbolic expression
-    * :class:`loopy.auto`, in which case an offset argument
-      is added automatically, immediately following this argument.
-    """
-
-    dim_names: tuple[str, ...] | None
-    """A tuple of strings providing names for the array axes, or *None*.
-    If given, must have the same number of entries as :attr:`dim_tags`
-    and :attr:`dim_tags`. These do not live in any particular namespace
-    (i.e. collide with no other names) and serve a purely
-    informational/documentational purpose. On occasion, they are used
-    to generate more informative names than could be achieved by
-    axis numbers.
-    """
+    layout_request: LegacyLayoutRequest | None
+    """Pending legacy layout input (not canonical state)."""
 
     alignment: int | None
     """Memory alignment of the array in bytes. For temporary arrays,
@@ -760,24 +1090,26 @@ class ArrayBase(ImmutableRecord, Taggable):
     .. versionadded:: 2020.2.2
     """
 
-    # Note that order may also wind up in attributes, if the
-    # number of dimensions has not yet been determined.
-
     allowed_extra_kwargs: ClassVar[tuple[str, ...]] = ()
 
     def __init__(self, name, dtype=None, shape=None, dim_tags=None, offset=0,
             dim_names=None, strides=None, order=None, for_atomic=False,
-            alignment=None, tags=None, **kwargs):
+            alignment=None, tags=None, array=None, layout_request=None,
+            **kwargs):
         """
         All of the following (except *name*) are optional.
-        Specify either strides or shape.
 
         :arg name: When passed to :class:`loopy.make_kernel`, this may contain
             multiple names separated by commas, in which case multiple arguments,
             each with identical properties, are created for each name.
 
-        :arg shape: May be any of the things specified under :attr:`shape`,
-            or a string which can be parsed into the previous form.
+        :arg array: An :class:`~loopy.kernel.array_value.Array`. If given, none
+            of the legacy shape/layout arguments may be given.
+
+        :arg shape: A :class:`namedisl.Set` (or ISL set string), a
+            :mod:`numpy`-style tuple of extents (or a string parseable to one),
+            or :class:`loopy.auto`. *None* is translated to
+            :class:`loopy.auto`.
 
         :arg dim_tags: A comma-separated list of tags as understood by
             :func:`loopy.kernel.array.parse_array_dim_tags`.
@@ -803,7 +1135,9 @@ class ArrayBase(ImmutableRecord, Taggable):
         :arg for_atomic:
             Whether the array is declared for atomic access, and, if necessary,
             using atomic-capable data types.
-        :arg offset: (See :attr:`offset`)
+        :arg offset: Offset from the beginning of the buffer to the point from
+            which the strides are counted, in units of the :attr:`dtype`.
+            Translated into the layout's base offset.
         :arg alignment: memory alignment in bytes
         :arg tags: An instance of or an Iterable of instances of
             :class:`pytools.tag.Tag`.
@@ -821,171 +1155,254 @@ class ArrayBase(ImmutableRecord, Taggable):
         if dtype is lp.auto:
             raise ValueError("dtype may not be lp.auto")
 
-        strides_known = strides is not None and strides is not lp.auto
-        shape_known = shape is not None and shape is not lp.auto
+        storage_shape = kwargs.pop("storage_shape", None)
+        base_indices = kwargs.pop("base_indices", None)
+        is_image = kwargs.pop("_is_image", False)
 
-        if strides_known:
-            strides = _parse_shape_or_strides(strides)
-
-        if shape_known:
-            shape = _parse_shape_or_strides(shape)
-
-        # {{{ check dim_names
-
-        if dim_names is not None:
-            if len(dim_names) != len(set(dim_names)):
-                raise LoopyError("dim_names are not unique")
-
-            for n in dim_names:
-                if not isinstance(n, str):
-                    raise LoopyError("found non-string '%s' in dim_names"
-                            % type(n).__name__)
-
-        # }}}
-
-        # {{{ convert strides to dim_tags (Note: strides override order)
-
-        if dim_tags is not None and strides_known:
-            raise TypeError("may not specify both strides and dim_tags")
-
-        if dim_tags is None and strides_known:
-            dim_tags = [FixedStrideArrayDimTag(s) for s in strides]
-            strides = None
-
-        # }}}
-
-        if dim_tags is not None:
-            dim_tags = parse_array_dim_tags(dim_tags,
-                    n_axes=(len(shape) if shape_known else None),
-                    use_increasing_target_axes=self.max_target_axes > 1,
-                    dim_names=dim_names)
-
-        # {{{ determine number of user axes
-
-        num_user_axes = None
-        if shape_known:
-            num_user_axes = len(shape)
-        for dim_iterable in [dim_tags, dim_names]:
-            if dim_iterable is not None:
-                new_num_user_axes = len(dim_iterable)
-
-                if num_user_axes is None:
-                    num_user_axes = new_num_user_axes
-                else:
-                    if new_num_user_axes != num_user_axes:
-                        raise LoopyError(
-                            "contradictory values for number of dimensions of "
-                            f"array '{name}' from shape, strides, dim_tags, or "
-                            f"dim_names: got {new_num_user_axes} but expected "
-                            f"{num_user_axes}")
-
-                del new_num_user_axes
-
-        # }}}
-
-        # {{{ convert order to dim_tags
-
-        if order is None and self.max_target_axes > 1:
-            # FIXME: Hackety hack. ImageArgs need to generate dim_tags even
-            # if no order is specified. Plus they don't care that much.
-            order = "C"
-
-        if dim_tags is None and num_user_axes is not None and order is not None:
-            dim_tags = parse_array_dim_tags(num_user_axes*[order],
-                    n_axes=num_user_axes,
-                    use_increasing_target_axes=self.max_target_axes > 1,
-                    dim_names=dim_names)
-
-        if dim_tags is not None:
-            order = None
-
-        # }}}
-
-        if dim_tags is not None:
-            # {{{ find number of target axes
-
-            target_axes = set()
-            for dim_tag in dim_tags:
-                if isinstance(dim_tag, _StrideArrayDimTagBase):
-                    target_axes.add(dim_tag.target_axis)
-
-            if target_axes != set(range(len(target_axes))):
-                raise LoopyError("target axes for variable '%s' are non-"
-                        "contiguous" % self.name)
-
-            num_target_axes = len(target_axes)
-            del target_axes
-
-            # }}}
-
-            if not (self.min_target_axes <= num_target_axes <= self.max_target_axes):
-                raise LoopyError("%s only supports between %d and %d target axes "
-                        "('%s' has %d)" % (type(self).__name__, self.min_target_axes,
-                            self.max_target_axes, self.name, num_target_axes))
-
-            new_dim_tags = convert_computed_to_fixed_dim_tags(
-                    name, num_user_axes, num_target_axes,
-                    shape, dim_tags)
-
-            if new_dim_tags is not None:
-                # successfully normalized
-                dim_tags = new_dim_tags
-                del new_dim_tags
-
-        if dim_tags is not None:
-            # for hashability
-            dim_tags = tuple(dim_tags)
-            order = None
-
-        if strides is not None:
-            # Preserve strides if we weren't able to process them yet.
-            # That only happens if they're set to loopy.auto (and 'guessed'
-            # in loopy.kernel.creation).
-
-            kwargs["strides"] = strides
-
-        if dim_names is not None and not isinstance(dim_names, tuple):
-            warn("dim_names is not a tuple when calling ArrayBase constructor",
-                    DeprecationWarning, stacklevel=2)
+        if array is None:
+            array, layout_request = build_array_from_legacy(
+                    name, shape=shape, dim_tags=dim_tags, offset=offset,
+                    dim_names=dim_names, strides=strides, order=order,
+                    storage_shape=storage_shape, base_indices=base_indices,
+                    is_image=is_image)
+        else:
+            if (dim_tags is not None or strides is not None
+                    or dim_names is not None or order is not None
+                    or storage_shape is not None
+                    or base_indices not in (None, auto)
+                    or (offset != 0 and offset is not None)):
+                raise TypeError("may not pass legacy shape/layout arguments "
+                                "together with 'array'")
+            from loopy.kernel.array_value import Array
+            if not isinstance(array, Array):
+                raise TypeError(f"'array' must be an Array, got '{type(array)}'")
 
         if tags is None:
             tags = frozenset()
 
-        if isinstance(offset, str):
-            offset = Variable(offset)
-
         ImmutableRecord.__init__(self,
                 name=name,
                 dtype=dtype,
-                shape=shape,
-                dim_tags=dim_tags,
-                offset=offset,
-                dim_names=dim_names,
-                order=order,
+                array=array,
+                layout_request=layout_request,
                 alignment=alignment,
                 for_atomic=for_atomic,
                 tags=tags,
                 **kwargs)
 
+    # {{{ copy with legacy keyword routing
+
+    def _legacy_kwargs(self) -> dict[str, Any]:
+        ary = self.array
+        req = self.layout_request
+        result: dict[str, Any] = {}
+
+        if ary.shape is auto:
+            result["shape"] = auto
+        elif ary.is_unchecked:
+            result["shape"] = None
+        elif req is not None and req.extents is not None:
+            result["shape"] = req.extents
+        else:
+            box = ary.box()
+            if box is not None:
+                result["shape"] = tuple(e for _, e in box)
+                origins = tuple(o for o, _ in box)
+                if not all(is_integer(o) and o == 0 for o in origins):
+                    result["base_indices"] = origins
+            else:
+                result["shape"] = ary.shape
+
+        if ary.axis_order is not auto and not _is_default_axis_names(
+                ary.axis_names):
+            result["dim_names"] = ary.axis_names
+
+        if req is not None:
+            result["dim_tags"] = req.dim_tags
+            result["order"] = req.order
+            result["strides"] = req.strides
+            result["offset"] = req.offset
+            result["storage_shape"] = req.storage_shape
+            if req.base_indices is not None:
+                result["base_indices"] = req.base_indices
+        else:
+            result["dim_tags"] = self.dim_tags
+            result["offset"] = self.offset
+            ss = self._layout_storage_shape()
+            if ss is not None:
+                result["storage_shape"] = ss
+        return result
+
+    def _layout_storage_shape(self) -> tuple[ArithmeticExpression, ...] | None:
+        from loopy.kernel.layout import RectangularLayout, layout_terminal
+        if self.array.layout is auto:
+            return None
+        term = layout_terminal(cast("Any", self.array.layout))
+        if not isinstance(term, RectangularLayout):
+            return None
+        box = self.array.box()
+        if box is None:
+            return None
+        rect_ext = {ax.logical_axis: ax.extent for ax in term.axes}
+        from loopy.symbolic import is_expression_equal
+        result = []
+        differs = False
+        for name, (_, ext) in zip(self.array.axis_names, box, strict=True):
+            if name in rect_ext:
+                if not is_expression_equal(rect_ext[name], ext):
+                    differs = True
+                result.append(rect_ext[name])
+            else:
+                result.append(ext)
+        return tuple(result) if differs else None
+
+    def copy(self, **kwargs: Any) -> Self:
+        legacy = {k: kwargs.pop(k) for k in list(kwargs)
+                  if k in _LEGACY_ARRAY_KWARGS}
+        if legacy:
+            if "array" in kwargs:
+                raise TypeError("may not pass legacy shape/layout arguments "
+                                "together with 'array'")
+            if (self.array.layout is not auto and self.layout_request is None
+                    and self.dim_tags is None):
+                # Layout not representable by legacy tags.
+                if not set(legacy) <= {"shape"}:
+                    raise LoopyError(
+                            f"array '{self.name}': cannot apply legacy layout "
+                            f"arguments {sorted(legacy)} to a layout that has "
+                            "no legacy representation")
+                from loopy.kernel.array_value import make_array
+                kwargs["array"] = make_array(
+                        legacy["shape"], layout=self.array.layout,
+                        axis_names=self.array.axis_names)
+                kwargs["layout_request"] = None
+            else:
+                base = self._legacy_kwargs()
+                if legacy.get("dim_tags") is not None:
+                    base["strides"] = None
+                    base["order"] = None
+                if legacy.get("strides") is not None:
+                    base["dim_tags"] = None
+                if "order" in legacy and "dim_tags" not in legacy:
+                    if base.get("dim_tags") is not None:
+                        # dim_tags take precedence over order
+                        legacy = {k: v for k, v in legacy.items()
+                                  if k != "order"}
+                if "shape" in legacy and "base_indices" not in legacy:
+                    base.pop("base_indices", None)
+                base.update(legacy)
+                array, request = build_array_from_legacy(
+                        kwargs.get("name", self.name),
+                        is_image=self.is_image,
+                        **base)
+                kwargs["array"] = array
+                kwargs["layout_request"] = request
+
+        return super().copy(**kwargs)
+
+    # }}}
+
+    # {{{ legacy views
+
+    @property
+    def shape(self) -> ShapeType | type[auto]:
+        """Deprecated compatibility view: the extents of the (zero-based)
+        box shape as a tuple, or :class:`loopy.auto`.
+
+        :raises LoopyError: for a shape that is not a zero-based box.
+        """
+        if self.array.shape is auto:
+            return auto
+        if self.array.is_unchecked:
+            return None
+        if (self.layout_request is not None
+                and self.layout_request.extents is not None):
+            return self.layout_request.extents
+        return self.array.rectangular_shape()
+
+    @property
+    def dim_tags(self) -> tuple[ArrayDimImplementationTag, ...] | None:
+        """Deprecated compatibility view of the layout as legacy dim tags, or
+        *None* if the layout is unknown or has no legacy representation."""
+        if self.layout_request is not None:
+            return self.layout_request.dim_tags
+        from loopy.kernel.array_value import dim_tags_from_layout
+        return dim_tags_from_layout(self.array.layout, self.array.axis_order)
+
+    @property
+    def offset(self) -> Expression | type[auto] | None:
+        """Deprecated compatibility view of the layout's base offset."""
+        if self.layout_request is not None:
+            return self.layout_request.offset
+        from loopy.kernel.layout import (
+            RectangularLayout,
+            layout_terminal,
+            layout_vector_length,
+        )
+        if self.array.layout is auto:
+            return 0
+        term = layout_terminal(cast("Any", self.array.layout))
+        if not isinstance(term, RectangularLayout):
+            return 0
+        off = term.base_offset
+        vlen = layout_vector_length(cast("Any", self.array.layout))
+        if off is auto or vlen == 1:
+            return off
+        vsize = 4 if vlen == 3 else vlen
+        from pymbolic.primitives import FloorDiv
+        if isinstance(off, FloorDiv) and off.denominator == vsize:
+            return off.numerator
+        return flatten(off * vsize)
+
+    @property
+    def dim_names(self) -> tuple[str, ...] | None:
+        """The logical axis names, or *None* if they are the default names."""
+        if self.array.axis_order is auto:
+            return None
+        names = self.array.axis_names
+        if _is_default_axis_names(names):
+            return None
+        return names
+
+    @property
+    def order(self) -> str | None:
+        if self.layout_request is not None:
+            return self.layout_request.order
+        return None
+
+    @property
+    def is_image(self) -> bool:
+        from loopy.kernel.layout import ImageLayout, layout_terminal
+        if self.layout_request is not None:
+            return self.layout_request.is_image
+        if self.array.layout is auto:
+            return False
+        return isinstance(layout_terminal(cast("Any", self.array.layout)),
+                          ImageLayout)
+
+    @property
+    def max_target_axes(self) -> int:
+        return 3 if self.is_image else 1
+
+    @property
+    def min_target_axes(self) -> int:
+        return 1 if self.is_image else 0
+
+    # }}}
+
     # Without this __hash__ is set to None because this class overrides __eq__.
     # Source: https://docs.python.org/3/reference/datamodel.html#object.__hash__
     def __hash__(self):
-        return super().__hash__()
+        return hash((type(self), self.name, self.dtype, self.array,
+                     self.alignment, self.tags))
 
     def __eq__(self, other):
-        from loopy.symbolic import (
-            is_expression_equal as isee,
-            is_tuple_of_expressions_equal as istoee,
-        )
         return (
                 type(self) is type(other)
                 and self.name == other.name
                 and self.dtype == other.dtype
-                and istoee(self.shape, other.shape)
-                and self.dim_tags == other.dim_tags
-                and isee(self.offset, other.offset)
-                and self.dim_names == other.dim_names
-                and self.order == other.order
+                and self.array == other.array
+                and _requests_equal(self.layout_request, other.layout_request)
                 and self.alignment == other.alignment
                 and self.for_atomic == other.for_atomic
                 and self.tags == other.tags
@@ -1010,28 +1427,34 @@ class ArrayBase(ImmutableRecord, Taggable):
 
         info_entries.append("type: %s" % type_str)
 
-        if self.shape is None:
-            info_entries.append("shape: unknown")
-        elif self.shape is lp.auto:
+        if self.array.shape is lp.auto:
             info_entries.append("shape: auto")
         else:
-            # shape is iterable
-            if self.dim_names is not None:
-                info_entries.append("shape: (%s)"
-                        % ", ".join(
-                            f"{n}:{i}"
-                            for n, i in zip(self.dim_names, self.shape, strict=True)))
-            else:
-                info_entries.append("shape: (%s)"
-                        % ", ".join(str(i) for i in self.shape))
+            shape_str = self.array.stringify_shape()
+            dim_names = self.dim_names
+            box = self.array.box()
+            if (dim_names is not None and box is not None
+                    and all(is_integer(o) and o == 0 for o, _ in box)):
+                shape_str = "(%s)" % ", ".join(
+                        f"{n}:{e}" for n, (_, e) in zip(dim_names, box,
+                                                        strict=True))
+            info_entries.append(f"shape: {shape_str}")
 
-        if self.dim_tags is not None and self.dim_tags != ():
+        dim_tags = self.dim_tags
+        if dim_tags is not None and dim_tags != ():
             info_entries.append("dim_tags: (%s)"
                     % ", ".join(i.stringify(self.max_target_axes > 1)
-                        for i in self.dim_tags))
+                        for i in dim_tags))
+        elif self.array.layout is not auto and dim_tags is None:
+            from loopy.kernel.layout import stringify_layout
+            info_entries.append(
+                    f"layout: {stringify_layout(self.array.layout)}")
 
-        if self.offset:
-            info_entries.append(f"offset: {self.offset}")
+        offset = self.offset
+        if offset and offset is not auto:
+            info_entries.append(f"offset: {offset}")
+        elif offset is auto:
+            info_entries.append("offset: auto")
 
         if self.tags:
             info_entries.append(
@@ -1053,26 +1476,27 @@ class ArrayBase(ImmutableRecord, Taggable):
         key_builder.rec(key_hash, type(self).__name__)
         key_builder.rec(key_hash, self.name)
         key_builder.rec(key_hash, self.dtype)
-        key_builder.rec(key_hash, self.shape)
-        key_builder.rec(key_hash, self.dim_tags)
-        key_builder.rec(key_hash, self.offset)
-        key_builder.rec(key_hash, self.dim_names)
-        key_builder.rec(key_hash, self.order)
+        key_builder.rec(key_hash, self.array)
+        key_builder.rec(key_hash, repr(self.layout_request))
         key_builder.rec(key_hash, self.alignment)
         key_builder.rec(key_hash, self.tags)
 
     def num_target_axes(self):
+        from loopy.kernel.layout import ImageLayout, layout_terminal
+        if self.array.layout is not auto:
+            term = layout_terminal(cast("Any", self.array.layout))
+            if isinstance(term, ImageLayout):
+                return term.num_target_axes
         target_axes = set()
-        for dim_tag in self.dim_tags:
+        for dim_tag in self.dim_tags or ():
             if isinstance(dim_tag, _StrideArrayDimTagBase):
                 target_axes.add(dim_tag.target_axis)
 
         return len(target_axes)
 
     def num_user_axes(self, require_answer=True):
-        from loopy import auto
-        if self.shape not in (None, auto):
-            return len(self.shape)
+        if self.array.axis_order is not auto:
+            return self.array.num_axes
         if self.dim_tags is not None:
             return len(self.dim_tags)
         if require_answer:
@@ -1085,68 +1509,38 @@ class ArrayBase(ImmutableRecord, Taggable):
         """Return a copy of self with all expressions replaced with what *mapper*
         transformed them into.
         """
-        changed = False
-        kwargs: dict[str, Any] = {}
-        import loopy as lp
-
-        if self.shape is not None and self.shape is not lp.auto:
-            assert isinstance(self.shape, tuple)
-
-            def none_pass_mapper(s: Expression | None) -> Expression | None:
-                if s is None:
-                    return s
-                else:
-                    return mapper(s)
-
-            new_shape = tuple(none_pass_mapper(s) for s in self.shape)
-            kwargs["shape"] = new_shape
-            if new_shape != self.shape:
-                changed = True
-
-        if self.dim_tags is not None:
-            new_dim_tags = [dim_tag.map_expr(mapper)
-                    for dim_tag in self.dim_tags]
-            kwargs["dim_tags"] = new_dim_tags
-            if new_dim_tags != self.dim_tags:
-                changed = True
-
-        # offset is not an expression, do not map.
-        if changed:
-            return self.copy(**kwargs)
+        new_array = self.array.map_expressions(mapper)
+        new_request = (None if self.layout_request is None
+                       else self.layout_request.map_exprs(mapper))
+        if new_array is self.array and new_request == self.layout_request:
+            result = self
         else:
-            return self
+            result = super().copy(array=new_array, layout_request=new_request)
+
+        if result.layout_request is not None and result.array.shape is not auto:
+            # The mapping may have made a pending legacy layout request
+            # resolvable (e.g. fix_parameters making a 'sep' extent
+            # constant): re-resolve it.
+            result = result.copy(shape=result._legacy_kwargs()["shape"])
+        return result
 
     def _vector_axis_index(self) -> int | None:
-        if self.dim_tags is None or self.shape is None:
+        from loopy.kernel.layout import VectorLayout, layout_find
+        if self.array.layout is auto or self.array.axis_order is auto:
             return None
-
-        vec_axes = [
-            i for i, dim_tag in enumerate(self.dim_tags)
-            if isinstance(dim_tag, VectorArrayDimTag)
-        ]
-        if len(vec_axes) > 1:
-            raise LoopyError("more than one axis of '{self.name}' is tagged 'vec'")
-
-        if not vec_axes:
+        vec = layout_find(cast("Any", self.array.layout), VectorLayout)
+        if vec is None:
             return None
-
-        iaxis, = vec_axes
-        return iaxis
+        ax = vec.lane_axis()
+        if ax is None:
+            raise LoopyError(f"vector lane of '{self.name}' is not a single axis")
+        return self.array.axis_names.index(ax)
 
     def vector_length(self) -> int:
-        iaxis = self._vector_axis_index()
-        if iaxis is None:
+        from loopy.kernel.layout import layout_vector_length
+        if self.array.layout is auto:
             return 1
-
-        assert isinstance(self.shape, tuple)
-
-        shape_i = self.shape[iaxis]
-        if not is_integer(shape_i):
-            raise LoopyError("shape of '%s' has non-constant-integer "
-                    "length for vector axis %d (0-based)" % (
-                        self.name, iaxis))
-
-        return int(shape_i)
+        return layout_vector_length(cast("Any", self.array.layout))
 
     def vector_size(self, target: TargetBase) -> int:
         """Return the size of the vector type used for the array
@@ -1154,23 +1548,12 @@ class ArrayBase(ImmutableRecord, Taggable):
 
         Note: For 3-vectors, this will be 4.
         """
-        iaxis = self._vector_axis_index()
-        if iaxis is None:
+        vlen = self.vector_length()
+        if vlen == 1:
             return 1
 
-        assert isinstance(self.shape, tuple)
         assert isinstance(self.dtype, LoopyType)
-
-        shape_i = self.shape[iaxis]
-        if not is_integer(shape_i):
-            raise LoopyError("shape of '%s' has non-constant-integer "
-                    "length for vector axis %d (0-based)" % (
-                        self.name, iaxis))
-
-        if self.dim_tags is None or self.shape is None:
-            return 1
-
-        vec_dtype = target.vector_dtype(self.dtype, int(shape_i))
+        vec_dtype = target.vector_dtype(self.dtype, vlen)
 
         return int(vec_dtype.itemsize) // int(self.dtype.itemsize)
 
@@ -1209,192 +1592,485 @@ def get_strides(array: ArrayBase) -> tuple[Expression, ...]:
     return tuple(result)
 
 
-# {{{ access code generation
+# {{{ access lowering
 
-@dataclass(frozen=True)
-class AccessInfo(ImmutableRecord):
-    array_name: str
-    vector_index: int | None
-    subscripts: tuple[ArithmeticExpression, ...]
+def _layout_needs_access_domain(layout: Any) -> bool:
+    """Whether lowering an access through *layout* requires an access domain
+    (i.e. whether it contains components that must be proven compile-time
+    constant using ISL). Plain terminal layouts are lowered symbolically."""
+    from loopy.kernel.layout import SeparateLayout, VectorLayout, layout_find
+    return (layout_find(layout, VectorLayout) is not None
+            or layout_find(layout, SeparateLayout) is not None)
 
 
-def _apply_offset(sub: ArithmeticExpression, ary: ArrayBase) -> ArithmeticExpression:
+def get_access_domain(
+            kernel: LoopKernel,
+            index: Sequence[ArithmeticExpression],
+            implemented_domain: nisl.Set | None,
+            extra_inames: Collection[str] = (),
+        ) -> nisl.Set:
+    """Return the execution domain for an access with subscript *index*,
+    for use as :attr:`loopy.kernel.layout.LogicalAccess.domain`.
+
+    This is the domain of the inames occurring in *index* (and
+    *extra_inames*), intersected with the kernel assumptions and with the
+    constraints already implemented by code generation (*implemented_domain*,
+    which, e.g., fixes unrolled inames to their current values).
     """
-    Helper for :func:`get_access_info`.
-    Augments *ary*'s subscript index expression (*sub*) with its offset info.
+    from loopy.symbolic import get_dependencies
 
-    :arg ary: An instance of :class:`ArrayBase`.
-    :arg array_name: Name to reference *ary* by.
+    deps: set[str] = set(extra_inames)
+    for idx in index:
+        deps |= get_dependencies(idx)
+    all_inames = kernel.all_inames()
+    inames = frozenset(deps & all_inames)
+
+    dom = kernel.get_inames_domain(inames) & kernel.assumptions
+
+    if implemented_domain is not None:
+        import namedisl as nisl
+        impl_out = set(implemented_domain.space.dimtype_to_names[
+            nisl.DimType.out])
+        dom_out = set(dom.space.dimtype_to_names[nisl.DimType.out])
+        impl = implemented_domain
+        if impl_out - dom_out:
+            impl = impl.project_out_except(
+                    sorted(impl_out & dom_out), dim_type=nisl.DimType.out)
+        dom = dom & impl
+
+    return dom
+
+
+# {{{ storage instances
+
+ArrayBaseT = TypeVar("ArrayBaseT", bound="ArrayBase")
+
+
+def get_instanced_layout(ary: ArrayBase) -> InstancedLayout | None:
+    """Return the :class:`~loopy.kernel.layout.InstancedLayout` of *ary*, or
+    *None* if its storage instances are not explicit."""
+    from loopy.kernel.layout import InstancedLayout
+    layout = ary.array.layout
+    if isinstance(layout, InstancedLayout):
+        return layout
+    return None
+
+
+def _instance_axis_positions(ary: ArrayBase) -> tuple[int, ...]:
+    inst = get_instanced_layout(ary)
+    if inst is None:
+        return ()
+    inst_axes = inst.instance_axes()
+    return tuple(i for i, name in enumerate(ary.array.axis_names)
+                 if name in inst_axes)
+
+
+def per_instance_array(ary: ArrayBaseT) -> ArrayBaseT:
+    """Return *ary* as seen within one storage instance: with the instance
+    axes removed from its logical shape and with the per-instance (child)
+    layout. Returns *ary* unchanged if it has no explicit storage instances.
+
+    The result serves declarations and other consumers of the legacy
+    per-axis views (:attr:`ArrayBase.shape`, :attr:`ArrayBase.dim_tags`).
     """
-    from pymbolic import var
+    inst = get_instanced_layout(ary)
+    if inst is None:
+        return ary
 
-    import loopy as lp
+    import namedisl as nisl
 
-    if ary.offset:
-        from loopy.kernel.data import TemporaryVariable
-        if isinstance(ary, TemporaryVariable):
-            # offsets for base_storage are added when the temporary
-            # is declared.
-            return sub
+    from loopy.kernel.array_value import Array
+    from loopy.kernel.layout import layout_without_instances
+    from loopy.kernel.shape import canonicalize_shape
 
-        if ary.offset is lp.auto:
-            raise AssertionError(
-                    f"Offset for '{ary.name}' should have been replaced "
-                    "with an actual argument by "
-                    "make_temporaries_for_offsets_and_strides "
-                    "during preprocessing.")
-        elif isinstance(ary.offset, str):
-            return var(ary.offset) + sub
+    inst_axes = inst.instance_axes()
+    names = tuple(n for n in ary.array.axis_names if n not in inst_axes)
+    shape = cast("nisl.Set", ary.array.shape)
+    shape = canonicalize_shape(
+            shape.project_out_except(list(names), dim_type=nisl.DimType.out),
+            names)
+    return ary.copy(
+            array=Array(shape=shape, axis_order=names,
+                        layout=layout_without_instances(inst, names)),
+            layout_request=None)
+
+
+def strip_instance_indices(ary: ArrayBase, index: Sequence[T]) -> tuple[T, ...]:
+    """Remove the entries for the storage-instance axes from the subscript
+    *index* to *ary*, giving a subscript to :func:`per_instance_array`."""
+    positions = set(_instance_axis_positions(ary))
+    if not positions:
+        return tuple(index)
+    return tuple(idx for i, idx in enumerate(index) if i not in positions)
+
+
+def storage_address_space(ary: ArrayBase) -> Any:
+    """The :class:`~loopy.AddressSpace` in which *ary* is stored. For arrays
+    with explicit storage instances, this is derived from the storage kind of
+    the layout (:attr:`~loopy.kernel.array_value.Array.storage_kind`);
+    otherwise it is the requested :attr:`address_space`."""
+    from loopy.kernel.data import AddressSpace
+    from loopy.kernel.layout import StorageKind
+    if get_instanced_layout(ary) is not None:
+        kind = ary.array.storage_kind
+        if kind == StorageKind.LOCAL_MEMORY:
+            return AddressSpace.LOCAL
+        elif kind == StorageKind.PRIVATE_MEMORY:
+            return AddressSpace.PRIVATE
         else:
-            # assume it's an expression
-            return ary.offset + sub
-    else:
-        return sub
+            raise AssertionError(kind)
+    return cast("Any", ary).address_space
 
 
-def get_access_info(kernel: LoopKernel,
+def _hw_id_name(is_local: bool, axis: int) -> str:
+    return f"_lpy_hw_{'l' if is_local else 'g'}{axis}"
+
+
+def _replace_hw_indices(expr: Expression) -> Expression:
+    from loopy.symbolic import (
+        GroupHardwareAxisIndex,
+        IdentityMapper,
+        LocalHardwareAxisIndex,
+    )
+
+    class HwIndexToVar(IdentityMapper[[]]):
+        def map_group_hw_index(self, expr: GroupHardwareAxisIndex, /):
+            return Variable(_hw_id_name(False, expr.axis))
+
+        def map_local_hw_index(self, expr: LocalHardwareAxisIndex, /):
+            return Variable(_hw_id_name(True, expr.axis))
+
+    return HwIndexToVar()(expr)
+
+
+def check_current_instance(
+            kernel: LoopKernel,
+            ary: ArrayBase,
+            index_exprs: Mapping[str, ArithmeticExpression],
+            implemented_domain: nisl.Set | None = None,
+            var_subst_map: Mapping[str, Expression] | None = None,
+        ) -> None:
+    """Prove that the access ``ary[index_exprs]`` (keyed by logical-axis
+    name) addresses the *current* storage instance, i.e. that the instance
+    keys of its :class:`~loopy.kernel.layout.InstancedLayout` equal the
+    current group (and local) hardware IDs.
+
+    In *index_exprs*, :class:`~loopy.symbolic.GroupHardwareAxisIndex` and
+    :class:`~loopy.symbolic.LocalHardwareAxisIndex` denote the current IDs,
+    and an iname tagged with a hardware axis equals its code generation base
+    plus that axis' ID. *var_subst_map* (as in
+    :attr:`loopy.codegen.CodeGenerationState.var_subst_map`) supplies the
+    expressions code generation uses for inames, if available.
+
+    :raises loopy.kernel.layout.LayoutError: if the access is (or cannot be
+        proven not to be) to a noncurrent instance.
+    """
+    from loopy.kernel.layout import LayoutError, _pw_aff_as_expr, _subst
+
+    inst = get_instanced_layout(ary)
+    if inst is None:
+        return
+    if inst.sequential_instance is not None:
+        raise LayoutError(f"'{ary.name}': sequential storage instances are not "
+                          "supported yet")
+
+    from loopy.kernel.data import GroupInameTag, LocalInameTag
+    from loopy.symbolic import get_dependencies
+
+    all_inames = kernel.all_inames()
+
+    def iname_replacement(iname: str) -> ArithmeticExpression | None:
+        tags = kernel.iname_tags_of_type(iname, (GroupInameTag, LocalInameTag))
+        if not tags:
+            return None
+        tag, = tags
+        if var_subst_map is not None and iname in var_subst_map:
+            return cast("ArithmeticExpression",
+                        _replace_hw_indices(var_subst_map[iname]))
+        from loopy.kernel.tools import get_hw_axis_base_for_codegen
+        from loopy.symbolic import pw_aff_to_expr
+        base = pw_aff_to_expr(
+                get_hw_axis_base_for_codegen(kernel, iname).as_pw_aff())
+        return Variable(_hw_id_name(isinstance(tag, LocalInameTag),
+                                    tag.axis)) + base
+
+    pending: list[tuple[ArithmeticExpression, str]] = []
+    for is_local, hw_axis, axis_name, logical_expr in inst.hardware_mappings:
+        target = _hw_id_name(is_local, hw_axis)
+        if axis_name is not None:
+            e = index_exprs[axis_name]
+        else:
+            e = _subst(_pw_aff_as_expr(logical_expr),
+                       {name: index_exprs[name]
+                        for name in ary.array.axis_names})
+        e = cast("ArithmeticExpression", _replace_hw_indices(e))
+        if isinstance(e, Variable) and e.name == target:
+            continue
+
+        env = {}
+        for dep in get_dependencies(e) & all_inames:
+            repl = iname_replacement(dep)
+            if repl is not None:
+                env[dep] = repl
+        if env:
+            e = flatten(_subst(e, env))
+            if isinstance(e, Variable) and e.name == target:
+                continue
+
+        pending.append((e, target))
+
+    if not pending:
+        return
+
+    # {{{ prove remaining equalities using ISL
+
+    from namedisl import DimType
+
+    from loopy.diagnostic import ExpressionToAffineConversionError
+    from loopy.symbolic import guarded_pwaff_from_expr
+
+    diffs = [e - Variable(target) for e, target in pending]
+    dom = get_access_domain(kernel, diffs, implemented_domain)
+    deps: set[str] = set()
+    for d in diffs:
+        deps |= get_dependencies(d)
+    missing = deps - dom.space.names
+    if missing:
+        dom = dom.add_dims(DimType.param, sorted(missing))
+
+    for (e, target), d in zip(pending, diffs, strict=True):
+        what = ("work item" if target.startswith("_lpy_hw_l")
+                else "work group")
+        try:
+            pw = guarded_pwaff_from_expr(dom.var_pw_affs, d)
+        except ExpressionToAffineConversionError as err:
+            raise LayoutError(
+                    f"access to '{ary.name}': cannot prove that instance "
+                    f"index '{e}' refers to the current {what} "
+                    "(not quasi-affine)") from err
+        if not (dom & pw.ne_set(0)).is_empty():
+            raise LayoutError(
+                    f"access to '{ary.name}': instance index '{e}' does not "
+                    f"(provably) refer to the current {what}; accesses to "
+                    "other storage instances are not supported")
+
+    # }}}
+
+# }}}
+
+
+def lower_array_access(
+            kernel: LoopKernel,
             ary: ArrayArg | TemporaryVariable,
             index: ArithmeticExpression | tuple[ArithmeticExpression, ...],
-            eval_expr: Callable[[Expression], int],
-            vectorization_info: VectorizationInfo | None
-        ) -> AccessInfo:
+            implemented_domain: nisl.Set | None = None,
+            vectorization_info: VectorizationInfo | None = None,
+            var_subst_map: Mapping[str, Expression] | None = None,
+        ) -> LoweredAccess:
+    """Lower the access ``ary[index]`` to a storage reference and a physical
+    coordinate, using ``ary.array.layout``.
+
+    Offsets and origins are part of the terminal layout's element index and
+    must not be reapplied by the caller.
+
+    :arg implemented_domain: the domain implemented by code generation so far,
+        typically :attr:`loopy.codegen.CodeGenerationState.implemented_domain`.
+        Only consulted (via :func:`get_access_domain`) if the layout has
+        vector or separate components.
+    :arg vectorization_info: an instance of
+        :class:`loopy.codegen.VectorizationInfo`, or *None*. If given and the
+        access cannot be lowered, :exc:`loopy.codegen.UnvectorizableError` is
+        raised so that code generation falls back to unrolling.
+    :arg var_subst_map: the code generation state's
+        :attr:`~loopy.codegen.CodeGenerationState.var_subst_map`, used to
+        relate hardware-parallel inames to hardware IDs in the
+        current-instance proof (see :func:`check_current_instance`) for
+        arrays with explicit storage instances.
+    :returns: a :class:`loopy.kernel.layout.LoweredAccess`.
     """
-    :arg ary: an object of type :class:`ArrayBase`
-    :arg index: a tuple of indices representing a subscript into ary
-    :arg vectorization_info: an instance of :class:`loopy.codegen.VectorizationInfo`,
-        or *None*.
-    """
+    from constantdict import constantdict
 
-    import loopy as lp
-
-    def eval_expr_assert_integer_constant(i, expr) -> int:
-        from pymbolic.mapper.evaluator import UnknownVariableError
-        try:
-            result = eval_expr(expr)
-        except UnknownVariableError as e:
-            assert ary.dim_tags is not None
-            raise LoopyError("When trying to index the array '%s' along axis "
-                    "%d (tagged '%s'), the index was not a compile-time "
-                    "constant (but it has to be in order for code to be "
-                    "generated). You likely want to unroll the iname(s) '%s'."
-                    % (ary.name, i, ary.dim_tags[i], str(e))) from None
-
-        if not is_integer(result):
-            raise LoopyError("subscript '%s[%s]' has non-constant "
-                    "index for separate-array axis %d (0-based)" % (
-                        ary.name, index, i))
-
-        return result
+    from loopy.kernel.layout import (
+        LayoutError,
+        LayoutLoweringContext,
+        LogicalAccess,
+    )
 
     if not isinstance(index, tuple):
         index = (index,)
 
-    if ary.dim_tags is None:
-        if len(index) != 1:
-            raise LoopyError("Array '%s' has no known axis implementation "
-                    "tags and therefore only supports one-dimensional "
-                    "indexing. (Did you mean 'shape=loopy.auto' instead of "
-                    "'shape=None'?)"
-                    % ary.name)
+    array = ary.array
+    if array.layout is auto or array.axis_order is auto:
+        raise LoopyError(f"array '{ary.name}' does not have a resolved layout "
+                         "at code generation time")
+    layout = cast("ArrayLayout", array.layout)
 
-        return AccessInfo(
-                array_name=ary.name,
-                subscripts=(_apply_offset(index[0], ary),),
-                vector_index=None)
-
-    if len(ary.dim_tags) != len(index):
+    axis_names = array.axis_names
+    if len(axis_names) != len(index):
         raise LoopyError("subscript to '%s[%s]' has the wrong "
                 "number of indices (got: %d, expected: %d)" % (
-                    ary.name, index, len(index), len(ary.dim_tags)))
+                    ary.name, index, len(index), len(axis_names)))
 
-    num_target_axes = ary.num_target_axes()
+    from loopy.kernel.layout import InstancedLayout
+    if isinstance(layout, InstancedLayout):
+        # Hardware IDs become (parameter) variables, so that the index
+        # expressions remain amenable to ISL.
+        index = tuple(cast("ArithmeticExpression", _replace_hw_indices(idx))
+                      for idx in index)
 
-    vector_index = None
-    subscripts: list[ArithmeticExpression] = [0] * num_target_axes
+    index_exprs = constantdict(dict(zip(axis_names, index, strict=True)))
 
-    vector_size = ary.vector_size(kernel.target)
-
-    # {{{ process separate-array dim tags first, to find array name
-
-    from loopy.kernel.data import ArrayArg
-    if isinstance(ary, ArrayArg) and ary._separation_info:
-        sep_index = []
-        remaining_index = []
-        for iaxis, (index_i, dim_tag) in enumerate(zip(index,
-                                                       ary.dim_tags, strict=True)):
-            if iaxis in ary._separation_info.sep_axis_indices_set:
-                sep_index.append(eval_expr_assert_integer_constant(iaxis, index_i))
-                assert isinstance(dim_tag, SeparateArrayArrayDimTag)
-            else:
-                remaining_index.append(index_i)
-
-        index = tuple(remaining_index)
-        # only arguments (not temporaries) may be sep-tagged
-        ary = cast("ArrayArg",
-            kernel.arg_dict[ary._separation_info.subarray_names[tuple(sep_index)]])
-
-    # }}}
-
-    # {{{ process remaining dim tags
-
-    assert ary.dim_tags is not None
-    for i, (idx, dim_tag) in enumerate(zip(index, ary.dim_tags, strict=True)):
-        if isinstance(dim_tag, FixedStrideArrayDimTag):
-            stride = dim_tag.stride
-
-            if is_integer(stride):
-                if not dim_tag.stride % vector_size == 0:
-                    raise LoopyError("array '%s' has axis %d stride of "
-                            "%d, which is not divisible by the size of the "
-                            "vector (%d)"
-                            % (ary.name, i, dim_tag.stride, vector_size))
-
-            elif stride is lp.auto:
-                raise AssertionError(
-                        f"Stride for axis {i+1} (1-based) of "
-                        "'{array_name}' should have been replaced "
-                        "with an actual argument by "
-                        "make_temporaries_for_offsets_and_strides "
-                        "during preprocessing.")
-
-            subscripts[dim_tag.target_axis] += flatten((stride // vector_size)*idx)
-
-        elif isinstance(dim_tag, SeparateArrayArrayDimTag):
-            raise AssertionError()
-
-        elif isinstance(dim_tag, VectorArrayDimTag):
-            from pymbolic.primitives import Variable
-            index_i = index[i]
-            if (vectorization_info is not None
-                    and isinstance(index_i, Variable)
-                    and index_i.name == vectorization_info.iname):
-                # We'll do absolutely nothing here, which will result
-                # in the vector being returned.
-                pass
-
-            else:
-                idx = eval_expr_assert_integer_constant(i, idx)
-
-                assert vector_index is None
-                vector_index = idx
-
-        else:
-            raise LoopyError("unsupported array dim implementation tag '%s' "
-                    "in array '%s'" % (dim_tag, ary.name))
-
-    # }}}
-
-    import loopy as lp
-    if ary.offset:
-        if num_target_axes > 1:
-            raise NotImplementedError("offsets for multiple image axes")
-
-        subscripts[0] = _apply_offset(subscripts[0], ary)
-
-    return AccessInfo(
+    context = LayoutLoweringContext(
             array_name=ary.name,
-            vector_index=vector_index,
-            subscripts=tuple(subscripts))
+            vectorization_iname=(None if vectorization_info is None
+                                 else vectorization_info.iname),
+            vectorization_length=(None if vectorization_info is None
+                                  else vectorization_info.length),
+            target=kernel.target)
+
+    try:
+        if isinstance(layout, InstancedLayout):
+            check_current_instance(kernel, ary, index_exprs,
+                                   implemented_domain, var_subst_map)
+
+        if _layout_needs_access_domain(layout):
+            domain = get_access_domain(kernel, index, implemented_domain)
+        else:
+            # The domain is not consulted by purely symbolic layouts.
+            domain = kernel.assumptions
+        access = LogicalAccess(domain, index_exprs)
+
+        # Separate layouts are lowered here, late: the selector picks the
+        # storage object (StorageReference.name/object_key).
+        return layout.lower_access(access, context)
+
+    except LayoutError as e:
+        if vectorization_info is not None:
+            from loopy.codegen import UnvectorizableError
+            raise UnvectorizableError(
+                    f"access to '{ary.name}' cannot be vectorized: {e}") from e
+        raise
+
+# }}}
+
+
+# {{{ separate storage objects (ABI expansion)
+
+def get_separate_layout(ary: ArrayBase) -> SeparateLayout | None:
+    """Return the :class:`~loopy.kernel.layout.SeparateLayout` of *ary* if its
+    (resolved) layout is separate, else *None*."""
+    from loopy.kernel.layout import InstancedLayout, SeparateLayout
+    layout = ary.array.layout
+    if layout is auto:
+        return None
+    if isinstance(layout, SeparateLayout):
+        return layout
+    if isinstance(layout, InstancedLayout) and isinstance(
+            layout.child, SeparateLayout):
+        raise LoopyError(f"'{ary.name}': separate layouts beneath instanced "
+                         "layouts are not supported")
+    return None
+
+
+def resolve_pending_separate_layout(ary: ArrayBase) -> ArrayBase:
+    """If *ary* still has a pending legacy layout request with ``sep`` axes
+    (e.g. because the extent of a ``sep`` axis only became constant after
+    :func:`loopy.fix_parameters`), build its layout now.
+
+    :raises LoopyError: if a ``sep`` axis does not have constant length.
+    """
+    if ary.array.layout is not auto or ary.layout_request is None:
+        return ary
+    dim_tags = ary.layout_request.dim_tags
+    if dim_tags is None or not any(
+            isinstance(t, SeparateArrayArrayDimTag) for t in dim_tags):
+        return ary
+    if ary.array.shape is auto:
+        return ary
+    result = ary.copy(shape=ary.shape, dim_tags=dim_tags)
+    if result.array.layout is auto:
+        for i, t in enumerate(dim_tags):
+            if isinstance(t, SeparateArrayArrayDimTag):
+                raise LoopyError(
+                        f"Axis {i+1} (1-based) of array '{ary.name}' is "
+                        "tagged 'sep', but does not have constant length.")
+    return result
+
+
+def separate_object_names(ary: ArrayBase
+                          ) -> tuple[tuple[tuple[int, ...], str], ...] | None:
+    """If *ary* has a separate layout, return ``(object_key, name)`` for each
+    of its physical storage objects in lexicographic key order (the order of
+    :func:`~loopy.kernel.layout.physical_allocation`), else *None*. Names are
+    given by :func:`~loopy.kernel.layout.separate_object_name`."""
+    sep = get_separate_layout(ary)
+    if sep is None:
+        return None
+    from loopy.kernel.layout import separate_object_name
+    return tuple((key, separate_object_name(ary.name, key))
+                 for key in sep.object_keys())
+
+
+@memoize_on_first_arg
+def make_separate_object_arg(ary: ArrayBase, key: tuple[int, ...]) -> ArrayBase:
+    """Return a variable describing the single physical storage object
+    *key* of the separate array *ary* (the selector fiber), named by
+    :func:`~loopy.kernel.layout.separate_object_name`.
+
+    This is lowering output for signature, declaration and runtime-wrapper
+    generation. It is never part of a kernel.
+    """
+    sep = get_separate_layout(ary)
+    assert sep is not None
+    from loopy.kernel.array_value import Array
+    from loopy.kernel.layout import (
+        separate_object_name,
+        separate_object_shape_and_layout,
+    )
+    shape = ary.array.shape
+    if shape is auto:
+        raise LoopyError(f"separate array '{ary.name}' has an unknown shape")
+    fshape, faxes, flayout = separate_object_shape_and_layout(
+            sep, cast("nisl.Set", shape), ary.array.axis_names, tuple(key))
+    return ary.copy(
+            name=separate_object_name(ary.name, key),
+            array=Array(shape=fshape, axis_order=faxes, layout=flayout))
+
+
+def expand_abi_names(kernel: LoopKernel, names: Iterable[str]) -> list[str]:
+    """Replace the name of each separate array argument in *names* by the
+    names of its physical storage objects."""
+    result: list[str] = []
+    for name in names:
+        arg = kernel.arg_dict.get(name)
+        objs = (separate_object_names(arg)
+                if isinstance(arg, ArrayBase) else None)
+        if objs is None:
+            result.append(name)
+        else:
+            result.extend(oname for _, oname in objs)
+    return result
+
+
+def get_abi_var_descriptor(kernel: LoopKernel, name: str) -> Any:
+    """Like :meth:`loopy.LoopKernel.get_var_descriptor`, but also accepts
+    the names of physical storage objects of separate array arguments (as
+    found in :class:`loopy.schedule.tools.KernelArgInfo`), for which the
+    result of :func:`make_separate_object_arg` is returned."""
+    try:
+        return kernel.get_var_descriptor(name)
+    except ValueError:
+        pass
+    for arg in kernel.args:
+        if not isinstance(arg, ArrayBase):
+            continue
+        objs = separate_object_names(arg)
+        if objs is None:
+            continue
+        for key, oname in objs:
+            if oname == name:
+                return make_separate_object_arg(arg, key)
+    raise ValueError(f"name '{name}' not known in kernel '{kernel.name}'")
 
 # }}}
 

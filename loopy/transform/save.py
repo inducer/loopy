@@ -27,7 +27,6 @@ THE SOFTWARE.
 
 import contextlib
 import logging
-from collections import UserDict
 from dataclasses import dataclass
 from functools import cached_property
 from typing import TYPE_CHECKING, Literal, cast, final
@@ -45,15 +44,23 @@ from loopy.kernel.data import (
     Iname,
     TemporaryVariable,
 )
+from loopy.kernel.layout import StorageKind
 from loopy.schedule import (
     Barrier,
     CallKernel,
     EnterLoop,
     LeaveLoop,
     ReturnFromKernel,
-    RunInstruction,
 )
-from loopy.schedule.tools import get_block_boundaries
+
+# The liveness analysis lives in loopy.schedule.liveness; these names are
+# re-exported here for compatibility.
+from loopy.schedule.liveness import (
+    InstructionLivenessResult as InstructionLivenessResult,
+    LivenessAnalysis,
+    LivenessResult as LivenessResult,
+    get_storage_kind,
+)
 from loopy.typing import InameStr, auto, not_none
 
 
@@ -75,145 +82,6 @@ __doc__ = """
 
 .. autofunction:: save_and_reload_temporaries
 """
-
-
-# {{{ liveness analysis
-
-@dataclass
-class InstructionLivenessResult:
-    live_in: set[str]
-    live_out: set[str]
-
-
-class LivenessResult(UserDict[int, InstructionLivenessResult]):
-    @classmethod
-    def make_empty(cls, nscheditems: int):
-        return cls((idx, InstructionLivenessResult(live_in=set(), live_out=set()))
-                   for idx in range(nscheditems))
-
-
-@final
-class LivenessAnalysis:
-    def __init__(self, kernel: LoopKernel):
-        self.kernel = kernel
-        self.linearization = not_none(kernel.linearization)
-
-    @memoize_method
-    def get_successor_relation(self):
-        successors = {}
-        block_bounds = get_block_boundaries(self.linearization)
-
-        for idx, (item, next_item) in enumerate(zip(
-                reversed(self.linearization),
-                reversed([*self.linearization, None]), strict=False)):
-            sched_idx = len(self.linearization) - idx - 1
-
-            # Look at next_item
-            if next_item is None:
-                after = set()
-            elif isinstance(next_item, EnterLoop):
-                # Account for empty loop
-                loop_end = block_bounds[sched_idx + 1]
-                after = successors[loop_end] | {sched_idx + 1}
-            elif isinstance(next_item, (LeaveLoop, RunInstruction,
-                    CallKernel, ReturnFromKernel, Barrier)):
-                after = {sched_idx + 1}
-            else:
-                raise LoopyError(
-                    f"unexpected type of schedule item: {type(next_item).__name__}")
-
-            # Look at item
-            if isinstance(item, LeaveLoop):
-                # Account for loop
-                loop_begin = block_bounds[sched_idx]
-                after |= {loop_begin}
-            elif not isinstance(item, (EnterLoop, RunInstruction,
-                    CallKernel, ReturnFromKernel, Barrier)):
-                raise LoopyError(
-                    f"unexpected type of schedule item: {type(item).__name__}")
-
-            successors[sched_idx] = after
-
-        return successors
-
-    def get_gen_and_kill_sets(self):
-        gen = {idx: set() for idx in range(len(self.linearization))}
-        kill = {idx: set() for idx in range(len(self.linearization))}
-
-        for sched_idx, sched_item in enumerate(self.linearization):
-            if not isinstance(sched_item, RunInstruction):
-                continue
-            insn = self.kernel.id_to_insn[sched_item.insn_id]
-            for var in insn.assignee_var_names():
-                if var not in self.kernel.temporary_variables:
-                    continue
-                if not insn.predicates:
-                    # Fully kills the liveness only when unconditional.
-                    kill[sched_idx].add(var)
-                if len(self.kernel.temporary_variables[var].shape) > 0:
-                    # For an array variable, all definitions generate a use as
-                    # well, because the write could be a partial write,
-                    # necessitating a reload of whatever is not written.
-                    #
-                    # We don't currently check if the write is a partial write
-                    # or a full write. Instead, we analyze the access
-                    # footprint later on to determine how much to reload/save.
-                    gen[sched_idx].add(var)
-            for var in insn.read_dependency_names():
-                if var not in self.kernel.temporary_variables:
-                    continue
-                gen[sched_idx].add(var)
-
-        return gen, kill
-
-    @memoize_method
-    def liveness(self):
-        logger.info("running liveness analysis")
-        successors = self.get_successor_relation()
-        gen, kill = self.get_gen_and_kill_sets()
-
-        # Fixed point iteration for liveness analysis
-        lr = LivenessResult.make_empty(len(self.linearization))
-
-        prev_lr = None
-
-        while prev_lr != lr:
-            from copy import deepcopy
-            prev_lr = deepcopy(lr)
-            for idx in range(len(self.linearization) - 1, -1, -1):
-                for succ in successors[idx]:
-                    lr[idx].live_out.update(lr[succ].live_in)
-                lr[idx].live_in = gen[idx] | (lr[idx].live_out - kill[idx])
-
-        logger.info("done running liveness analysis")
-
-        return lr
-
-    def print_liveness(self):
-        print(75 * "-")
-        print("LIVE IN:")
-        for sched_idx in range(len(self.linearization)):
-            print("{item}: {{{vars}}}".format(
-                item=sched_idx,
-                vars=", ".join(sorted(self[sched_idx].live_in))))
-        print(75 * "-")
-        print("LIVE OUT:")
-        for sched_idx in range(len(self.linearization)):
-            print("{item}: {{{vars}}}".format(
-                item=sched_idx,
-                vars=", ".join(sorted(self[sched_idx].live_out))))
-        print(75 * "-")
-
-    def __getitem__(self, sched_idx: int):
-        """
-        :arg insn: An instruction name or instance of
-            :class:`loopy.instruction.InstructionBase`
-
-        :returns: A :class:`LivenessResult` associated with `insn`
-        """
-        return self.liveness()[sched_idx]
-
-# }}}
 
 
 # {{{ save and reload implementation
@@ -475,7 +343,7 @@ class TemporarySaver:
             self.kernel.get_grid_sizes_for_insn_ids_as_exprs(accessor_insn_ids,
                 self.callables_table))
 
-        if temporary.address_space == AddressSpace.LOCAL:
+        if get_storage_kind(temporary) == StorageKind.LOCAL_MEMORY:
             # Elide local axes in the save slot for local temporaries.
             del local_tags[:]
             local_sizes = ()
@@ -488,8 +356,10 @@ class TemporarySaver:
     def auto_promote_temporary(self, temporary_name):
         temporary = self.kernel.temporary_variables[temporary_name]
 
-        if temporary.address_space == AddressSpace.GLOBAL:
-            # Nothing to be done for global temporaries (I hope)
+        if get_storage_kind(temporary) in (
+                StorageKind.GLOBAL_BUFFER, StorageKind.CONSTANT_BUFFER):
+            # Global storage persists across subkernel launches: nothing
+            # to be done.
             return None
 
         if temporary.initializer is not None:
@@ -709,7 +579,7 @@ class TemporarySaver:
         for new_iname, dim_size in zip(
                     non_hw_dim_names, promoted_temporary.non_hw_dims, strict=True):
 
-            if orig_temporary.address_space == AddressSpace.LOCAL:
+            if get_storage_kind(orig_temporary) == StorageKind.LOCAL_MEMORY:
                 # If the temporary has local scope, then loads / stores can
                 # be done in parallel.
                 from loopy.kernel.data import AutoFitLocalInameTag

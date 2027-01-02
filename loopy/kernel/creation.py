@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from loopy.isl_helpers import base_index_and_length
-
 
 __copyright__ = "Copyright (C) 2012 Andreas Kloeckner"
 
@@ -1544,20 +1542,25 @@ def create_temporaries(knl: LoopKernel,
 
 # {{{ determine shapes of temporaries
 
-def find_shapes_of_vars(
+def find_access_ranges_of_vars(
         knl: LoopKernel,
         var_names: Collection[str],
         feed_expression: Callable[
             [Callable[[Expression, InameStrSet], Expression]],
             None]
-    ) -> tuple[dict[str, tuple[ArithmeticExpression, ...]],
-               dict[str, tuple[ArithmeticExpression, ...]],
-               dict[str, str]]:
+    ) -> dict[str, nisl.Set | None]:
+    """Return a mapping from each name in *var_names* to the exact union of
+    the logical access ranges of that variable in all expressions supplied
+    via *feed_expression*, as a :class:`namedisl.Set` whose set dimensions
+    are named by :func:`~loopy.symbolic.get_access_map_storage_names`.
+    A value of *None* indicates that no subscripted access was found.
 
-    # FIXME: Seems redundant wrt guess_var_shape.
-
+    :raises LoopyError: if the access range of any subscript to one of the
+        variables cannot be represented quasi-affinely. No access is silently
+        omitted.
+    """
     if not var_names:
-        return {}, {}, {}
+        return {}
 
     from loopy.symbolic import BatchedAccessMapMapper, SubstitutionRuleExpander
     submap = SubstitutionRuleExpander(knl.substitutions)
@@ -1571,52 +1574,160 @@ def find_shapes_of_vars(
 
     feed_expression(run_through_armap)
 
-    var_to_base_indices: dict[str, tuple[ArithmeticExpression, ...]] = {}
-    var_to_shape: dict[str, tuple[ArithmeticExpression, ...]] = {}
-    var_to_error: dict[str, str] = {}
-
-    from loopy.diagnostic import StaticValueFindingError
-
+    result: dict[str, nisl.Set | None] = {}
     for var_name in var_names:
-        access_range = armap.get_access_range(var_name)
         bad_subscripts = armap.bad_subscripts[var_name]
+        if bad_subscripts:
+            raise LoopyError(
+                    f"cannot infer the shape of temporary '{var_name}' "
+                    "(requested via shape=loopy.auto): the access range of "
+                    "subscript(s) "
+                    f"{', '.join(repr(str(s)) for s in bad_subscripts)} "
+                    "cannot be represented quasi-affinely in terms of the "
+                    "loop indices and integer parameters. Specify the shape "
+                    "of the temporary explicitly.")
 
-        if access_range is not None:
-            stor_axis_names = get_access_map_storage_names(access_range)
-            try:
-                base_indices, shape = list(zip(*[
-                    base_index_and_length(
-                        knl.isl_cache, access_range, ax_name)
-                        for ax_name in stor_axis_names], strict=True))
-            except StaticValueFindingError as e:
-                var_to_error[var_name] = str(e)
-                continue
+        result[var_name] = armap.get_access_range(var_name)
 
-        else:
-            if bad_subscripts:
-                raise RuntimeError("cannot determine access range for '%s': "
-                        "undetermined index in subscript(s) '%s'"
-                        % (var_name, ", ".join(
-                                str(i) for i in bad_subscripts)))
+    return result
 
-            # no subscripts found, let's call it a scalar
-            base_indices = ()
-            shape = ()
 
-        var_to_base_indices[var_name] = base_indices
-        var_to_shape[var_name] = shape
+def _shape_from_access_range(
+        knl: LoopKernel,
+        var_name: str,
+        access_range: nisl.Set,
+        axis_names: Sequence[str],
+    ) -> nisl.Set:
+    """Turn an access range (in storage axis names) into a logical shape with
+    set dimensions *axis_names* that depends only on integer parameters that
+    are read-only value arguments."""
+    from namedisl import DimType
 
-    return var_to_base_indices, var_to_shape, var_to_error
+    from loopy.kernel.shape import canonicalize_shape
+
+    storage_names = get_access_map_storage_names(access_range)
+    if len(storage_names) != len(axis_names):
+        raise LoopyError(
+                f"temporary '{var_name}' is accessed with "
+                f"{len(storage_names)} indices, but has {len(axis_names)} "
+                f"named axes ({', '.join(axis_names)})")
+
+    # Parameters that are not read-only value arguments (e.g. temporaries
+    # occurring in data-dependent loop bounds) cannot occur in a shape.
+    # Projecting them out yields the union of the access ranges over all
+    # their possible values.
+    allowed_params = knl.get_unwritten_value_args()
+    shape = access_range
+    disallowed = sorted(set(shape.space.param_names) - allowed_params)
+    if disallowed:
+        shape = shape.project_out(disallowed)
+
+    # Remove parameters that the set does not involve.
+    unused_params = sorted(
+            pname for pname in shape.space.param_names
+            if not shape.involves_dims([pname]))
+    if unused_params:
+        shape = shape.project_out(unused_params)
+
+    # rename storage axis names to logical axis names (two-phase, to allow
+    # for permutations of default names)
+    renames = [(s, a) for s, a in zip(storage_names, axis_names, strict=True)
+               if s != a]
+    if renames:
+        if set(axis_names) & set(shape.space.param_names):
+            raise LoopyError(
+                    f"axis names of temporary '{var_name}' collide with "
+                    "parameter names: "
+                    f"{sorted(set(axis_names) & set(shape.space.param_names))}")
+        tmp = [(s, f"_lpy_tmp_axis_{i}") for i, (s, _) in enumerate(renames)]
+        shape = shape.rename_dims(tmp)
+        shape = shape.rename_dims([
+            (f"_lpy_tmp_axis_{i}", a) for i, (_, a) in enumerate(renames)])
+
+    assert shape.space.dim(DimType.out) == len(axis_names)
+    return canonicalize_shape(shape.coalesce(), axis_names)
+
+
+def _layout_for_inferred_shape(
+        knl: LoopKernel,
+        tv: TemporaryVariable,
+        shape: nisl.Set,
+        axis_names: Sequence[str],
+    ) -> TemporaryVariable:
+    """Return *tv* with the exact inferred logical *shape* and a layout over
+    the bounding box of *shape*."""
+    from loopy.diagnostic import StaticValueFindingError
+    from loopy.kernel.array_value import make_array
+    from loopy.kernel.layout import make_c_layout, make_f_layout
+    from loopy.kernel.shape import make_shape_from_extents, shape_bounding_box
+
+    try:
+        box = shape_bounding_box(shape, axis_names)
+    except StaticValueFindingError:
+        try:
+            box = shape_bounding_box(shape, axis_names, context=shape.params())
+        except StaticValueFindingError as e:
+            raise LoopyError(
+                    f"cannot allocate temporary '{tv.name}': no static "
+                    f"bounding box was found for its inferred shape '{shape}' "
+                    f"({e}). Specify the shape of the temporary explicitly."
+                    ) from e
+
+    origins = [o for o, _ in box]
+    extents = [e for _, e in box]
+
+    req = tv.layout_request
+    order = "C" if req is None else req.order
+    plain_request = req is None or (
+            req.dim_tags is None
+            and req.strides is None
+            and req.storage_shape is None
+            and req.offset in (0, None)
+            and (order is None or (isinstance(order, str) and order in "cCfF")))
+
+    if plain_request:
+        make_layout = (make_f_layout
+                       if isinstance(order, str) and order in "fF"
+                       else make_c_layout)
+        layout = make_layout(axis_names, extents, origins)
+    else:
+        # A legacy layout request (dim tags, strides, ...): let the legacy
+        # machinery build the layout over the bounding box, then put back the
+        # exact shape.
+        boxed = tv.copy(shape=tuple(extents), base_indices=tuple(origins))
+        if boxed.array.layout is auto:
+            raise LoopyError(
+                    f"temporary '{tv.name}': cannot construct a layout for "
+                    f"inferred shape '{shape}' from the layout request "
+                    f"{req}. Specify the shape of the temporary explicitly.")
+        layout = boxed.array.layout
+
+    box_set = make_shape_from_extents(extents, axis_names, origins)
+    if not (box_set & shape.params()) <= shape:
+        warn_with_kernel(knl, "temp_layout_overapproximates_shape",
+                f"the layout of temporary '{tv.name}' allocates a bounding "
+                f"box ('{box_set}') that strictly contains its inferred "
+                f"logical shape ('{shape}'). Some allocated elements will "
+                "never be accessed.")
+
+    return tv.copy(
+            array=make_array(shape, layout=layout, axis_names=axis_names),
+            layout_request=None)
 
 
 def determine_shapes_of_temporaries(knl: LoopKernel) -> LoopKernel:
-    import loopy as lp
+    """Infer the logical shapes (and, if needed, layouts) of temporaries with
+    ``shape=loopy.auto``.
 
+    The inferred shape is the exact union of the logical access ranges of the
+    temporary. Its layout (unless otherwise requested) is a C layout over the
+    bounding box of that union, with origins at the box's lower bounds.
+    """
     vars_needing_shape_inference: set[str] = set()
     scalar_vars: set[str] = set()
 
     for tv in knl.temporary_variables.values():
-        if tv.shape is lp.auto or tv.base_indices is lp.auto:
+        if tv.array.shape is auto:
             vars_needing_shape_inference.add(tv.name)
 
     from pymbolic.primitives import Variable
@@ -1638,64 +1749,28 @@ def determine_shapes_of_temporaries(knl: LoopKernel) -> LoopKernel:
             insn.with_transformed_expressions(
                     lambda expr: receiver(expr, insn.within_inames))  # ruff:ignore[function-uses-loop-variable]
 
-    var_to_base_indices, var_to_shape, var_to_error = (
-        find_shapes_of_vars(
-                knl, vars_needing_shape_inference, feed_all_expressions))
+    var_to_access_range = find_access_ranges_of_vars(
+                knl, vars_needing_shape_inference, feed_all_expressions)
 
-    # {{{ fall back to legacy method
-
-    if len(var_to_error) > 0:
-        vars_needing_shape_inference = set(var_to_error.keys())
-
-        for varname, err in var_to_error.items():
-            warn_with_kernel(knl, "temp_shape_fallback",
-                             "Had to fall back to legacy method of determining "
-                             "shape of temporary '%s' because: %s"
-                             % (varname, err))
-
-        def feed_assignee_of_instruction(
-                receiver: Callable[[Expression, InameStrSet], Expression]
-            ) -> None:
-            for insn in knl.instructions:
-                for assignee in insn.assignees:
-                    receiver(assignee, insn.within_inames)
-
-        var_to_base_indices_fallback, var_to_shape_fallback, var_to_error = (
-            find_shapes_of_vars(
-                    knl, vars_needing_shape_inference, feed_assignee_of_instruction))
-
-        if len(var_to_error) > 0:
-            # No way around errors: propagate an exception upward.
-            formatted_errors = (
-                "\n\n".join(f"'{varname}': {var_to_error[varname]}"
-                            for varname in sorted(var_to_error.keys())))
-
-            raise LoopyError("got the following exception(s) trying to find the "
-                    "shape of temporary variables: %s" % formatted_errors)
-
-        var_to_base_indices.update(var_to_base_indices_fallback)
-        var_to_shape.update(var_to_shape_fallback)
-
-    # }}}
-
-    new_temp_vars: dict[str, lp.TemporaryVariable] = {}
+    new_temp_vars: dict[str, TemporaryVariable] = {}
     changed = False
 
     for tv in knl.temporary_variables.values():
-        if tv.name in scalar_vars:
-            if tv.base_indices is lp.auto:
-                tv = tv.copy(base_indices=())
-                changed = True
-            if tv.shape is lp.auto:
+        if tv.array.shape is auto:
+            access_range = (None if tv.name in scalar_vars
+                            else var_to_access_range[tv.name])
+            if access_range is None:
+                # no subscripted access: a scalar
                 tv = tv.copy(shape=())
-                changed = True
-        else:
-            if tv.base_indices is lp.auto:
-                tv = tv.copy(base_indices=var_to_base_indices[tv.name])
-                changed = True
-            if tv.shape is lp.auto:
-                tv = tv.copy(shape=var_to_shape[tv.name])
-                changed = True
+            else:
+                if tv.array.axis_order is not auto:
+                    axis_names = tv.array.axis_names
+                else:
+                    axis_names = tuple(get_access_map_storage_names(access_range))
+                shape = _shape_from_access_range(
+                        knl, tv.name, access_range, axis_names)
+                tv = _layout_for_inferred_shape(knl, tv, shape, axis_names)
+            changed = True
         new_temp_vars[tv.name] = tv
 
     if not changed:
@@ -1718,13 +1793,13 @@ def guess_arg_shape_if_requested(kernel: LoopKernel,
 
     var_names = [
         arg.name for arg in kernel.args
-        if isinstance(arg, ArrayBase) and arg.shape is lp.auto]
+        if isinstance(arg, ArrayBase) and arg.array.shape is lp.auto]
 
     shapes = guess_var_shape(kernel, var_names) if var_names else []
 
     count = 0
     for arg in kernel.args:
-        if isinstance(arg, ArrayBase) and arg.shape is lp.auto:
+        if isinstance(arg, ArrayBase) and arg.array.shape is lp.auto:
             shape = shapes[count]
             count = count + 1
             arg = arg.copy(shape=shape)
@@ -1744,7 +1819,12 @@ def apply_default_order_to_args(kernel: LoopKernel,
 
     processed_args: list[KernelArgument] = []
     for arg in kernel.args:
-        if isinstance(arg, ArrayBase):
+        if (isinstance(arg, ArrayBase)
+                and arg.layout_request is None
+                and arg.array.layout is not auto):
+            # explicit layout given: nothing to default
+            pass
+        elif isinstance(arg, ArrayBase):
             if default_order in ["c", "f", "C", "F"]:
                 if arg.dim_tags is None:
                     arg = arg.copy(order=default_order)

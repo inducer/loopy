@@ -28,7 +28,7 @@ import logging
 import os
 import tempfile
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import numpy as np
 from codepy.jit import compile_from_string
@@ -57,6 +57,7 @@ if TYPE_CHECKING:
     from loopy.codegen.result import GeneratedProgram
     from loopy.kernel import LoopKernel
     from loopy.kernel.data import ArrayArg
+    from loopy.kernel.layout import RuntimeArrayInterface
     from loopy.schedule.tools import KernelArgInfo
     from loopy.translation_unit import TranslationUnit
 
@@ -115,6 +116,7 @@ class CExecutionWrapperGenerator(ExecutionWrapperGeneratorBase):
 
     def handle_alloc(
             self, gen: CodeGenerator, arg: ArrayArg,
+            rt_iface: RuntimeArrayInterface,
             strify: Callable[[Expression | tuple[Expression]], str],
             skip_arg_checks: bool) -> None:
         """
@@ -122,20 +124,23 @@ class CExecutionWrapperGenerator(ExecutionWrapperGeneratorBase):
         """
         from pymbolic import var
 
-        assert isinstance(arg.shape, tuple)
         assert isinstance(arg.dtype, LoopyType)
-        num_axes = len(arg.shape)
-        for i in range(num_axes):
-            gen("_lpy_shape_%d = %s" % (i, strify(arg.shape[i])))
+        assert rt_iface.physical_shape is not None
+        assert rt_iface.strides is not None
+        host_shape = rt_iface.physical_shape
+        strides = rt_iface.strides
 
-        from loopy.kernel.array import get_strides
-        strides = get_strides(arg)
+        num_axes = len(host_shape)
+        for i in range(num_axes):
+            gen("_lpy_shape_%d = %s" % (i, strify(
+                cast("Expression", host_shape[i]))))
+
         num_axes = len(strides)
 
         itemsize = arg.dtype.numpy_dtype.itemsize
         for i in range(num_axes):
             gen("_lpy_strides_%d = %s" % (i, strify(
-                itemsize*strides[i])))
+                itemsize*cast("Expression", strides[i]))))
 
         if not skip_arg_checks:
             for i in range(num_axes):
@@ -152,9 +157,7 @@ class CExecutionWrapperGenerator(ExecutionWrapperGeneratorBase):
                 for i in range(num_axes))
 
         # find order of array
-        from loopy.kernel.array import get_strides
-        strides = get_strides(arg)
-        order = "'C'" if (arg.shape == () or strides[-1] == 1) else "'F'"
+        order = "'C'" if (host_shape == () or strides[-1] == 1) else "'F'"
 
         gen(f"{arg.name} = _lpy_np.empty({strify(sym_shape)}, "
                 f"{self.python_dtype_str(gen, arg.dtype.numpy_dtype)}, "
@@ -208,16 +211,17 @@ class CExecutionWrapperGenerator(ExecutionWrapperGeneratorBase):
 
     def generate_output_handler(self, gen: CodeGenerator,
             kernel: LoopKernel, kai: KernelArgInfo) -> None:
+        from loopy.kernel.array import get_abi_var_descriptor
         options = kernel.options
 
         if options.return_dict:
             gen("return None, {%s}"
                     % ", ".join(f'"{arg_name}": {arg_name}'
                         for arg_name in kai.passed_arg_names
-                        if kernel.arg_dict[arg_name].is_output))
+                        if get_abi_var_descriptor(kernel, arg_name).is_output))
         else:
             out_names = [arg_name for arg_name in kai.passed_arg_names
-                    if kernel.arg_dict[arg_name].is_output]
+                    if get_abi_var_descriptor(kernel, arg_name).is_output]
             if out_names:
                 gen(f"return None, ({', '.join(out_names)},)")
             else:
@@ -412,8 +416,9 @@ def _args_to_ctypes(kernel: LoopKernel, passed_names: Sequence[str]):
         return basetype
 
     arg_info = []
+    from loopy.kernel.array import get_abi_var_descriptor
     for arg_name in passed_names:
-        arg = kernel.arg_dict[arg_name]
+        arg = get_abi_var_descriptor(kernel, arg_name)
 
         ctype = _dtype_to_ctype(arg.dtype)
         if isinstance(arg, ArrayBase):

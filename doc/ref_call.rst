@@ -53,6 +53,58 @@ arguments. Since a :class:`~loopy.kernel.data.KernelArgument` can be both an
 input and an output, such arguments would be a part of the call instruction's
 assignees as well as the call expression node's parameters.
 
+Array arguments passed through sub-array references
+---------------------------------------------------
+
+An array region is passed to a callable as a :class:`~loopy.SubArrayRef`, such
+as ``[i, k]: x[i, j, k]``. The callee sees an array whose logical axes
+correspond, in order, to the swept inames (``i`` and ``k`` here), each shifted
+so that its lower bound becomes zero. Its logical shape is the exact swept
+domain (not a bounding box of it), and its layout is the caller's layout of
+``x`` pulled back through the map from the swept inames to the subscript of
+``x``, relative to the element at the base point, which is where the call
+passes its pointer. Steps other than one (including negative steps) therefore
+become strides of the callee's layout.
+
+A sub-array reference must satisfy:
+
+- its subscript is quasi-affine in the swept inames and parameters;
+- the swept domain is contained in the shape of ``x`` (an out-of-bounds
+  sub-array reference is an error; it is never silently shrunk);
+- it does not refer to any element of ``x`` more than once (the map from swept
+  inames to indices is injective);
+- its shape and layout do not depend on non-swept inames.
+
+Array argument descriptors
+--------------------------
+
+:class:`~loopy.kernel.function_interface.ArrayArgDescriptor` holds an
+:class:`~loopy.kernel.array_value.Array` (a logical shape plus a layout) in its
+:attr:`~loopy.kernel.function_interface.ArrayArgDescriptor.array` attribute, the
+same value that kernel arguments hold, along with a (transitional) address
+space. A descriptor whose shape is not yet known is not represented at all;
+``shape=None`` descriptors no longer exist.
+
+.. note::
+
+    *Source-level compatibility.* Implementations of
+    :meth:`~loopy.InKernelCallable.with_descrs` that read ``descr.shape`` or
+    ``descr.dim_tags`` keep working for arrays whose shape is a zero-based box
+    and whose layout has a legacy (strided) representation: these are now
+    read-only compatibility views. ``descr.shape`` raises for other shapes,
+    and ``descr.dim_tags`` is *None* for other layouts. New code should use
+
+    - ``descr.array.rectangular_shape()`` for the tuple of extents,
+    - ``descr.array.linear_strides()`` for per-axis strides,
+    - ``descr.array.shape`` and ``descr.array.layout`` for the full
+      description.
+
+    Descriptors can no longer be constructed as
+    ``ArrayArgDescriptor(shape=..., address_space=..., dim_tags=...)``; use
+    :func:`~loopy.kernel.function_interface.make_array_arg_descriptor` with
+    the same arguments instead. ``descr.copy(shape=..., dim_tags=...)``
+    continues to work.
+
 Entry points
 ------------
 

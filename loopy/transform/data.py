@@ -25,7 +25,7 @@ THE SOFTWARE.
 
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 from warnings import warn
 
 import numpy as np
@@ -33,6 +33,7 @@ from constantdict import constantdict
 from typing_extensions import final, override
 
 import namedisl as nisl
+import pymbolic.primitives as p
 from namedisl import DimType
 from pytools import MovedFunctionDeprecationWrapper
 
@@ -40,6 +41,7 @@ from loopy.diagnostic import LoopyError
 from loopy.kernel import LoopKernel
 from loopy.kernel.data import (
     AddressSpace,
+    ArrayArg,
     ImageArg,
     SubstitutionRule,
     TemporaryVariable,
@@ -61,8 +63,16 @@ from loopy.typing import assert_tuple, auto
 if TYPE_CHECKING:
     from pymbolic import ArithmeticExpression, Expression
 
-    from loopy.kernel.array import ToDimTagsParseable
+    from loopy.kernel.array import (
+        ArrayBase,
+        ArrayDimImplementationTag,
+        ToDimTagsParseable,
+    )
+    from loopy.kernel.layout import ArrayLayout
     from loopy.match import ToMatchConvertible
+
+
+ArrayT = TypeVar("ArrayT", bound="ArrayArg | TemporaryVariable")
 
 
 # {{{ convenience: add_prefetch
@@ -492,7 +502,28 @@ def tag_array_axes(
             ary_names: str | Sequence[str],
             dim_tags: ToDimTagsParseable,
         ):
-    """
+    """Set the layout of the arrays *ary_names* from legacy axis
+    implementation tags.
+
+    This is a compatibility front end: the tags are parsed by
+    :func:`loopy.kernel.array.parse_array_dim_tags` and converted into an
+    :ref:`array layout <array-layouts>` using the layout factories:
+
+    - C/F/nesting-level tags become a rectangular layout
+      (:func:`~loopy.kernel.layout.make_c_layout`,
+      :func:`~loopy.kernel.layout.make_f_layout`, or
+      :func:`~loopy.kernel.layout.make_strided_layout`),
+    - ``stride:`` tags become :func:`~loopy.kernel.layout.make_strided_layout`,
+    - a ``vec`` tag becomes a :class:`~loopy.kernel.layout.VectorLayout` whose
+      lane is the projection onto that axis,
+    - ``sep`` tags become a :class:`~loopy.kernel.layout.SeparateLayout` whose
+      selectors are projections onto those axes.
+
+    The array's logical shape must be a box. If the shape is not yet known
+    (:class:`loopy.auto`), the tags are retained as a pending legacy request
+    and converted once the shape is known. New code should prefer
+    :func:`set_array_layout`.
+
     :arg dim_tags: a tuple of
         :class:`loopy.kernel.array.ArrayDimImplementationTag` or a string that
         parses to one. See :func:`loopy.kernel.array.parse_array_dim_tags` for a
@@ -517,14 +548,288 @@ def tag_array_axes(
         ary = achng.get()
 
         from loopy.kernel.array import parse_array_dim_tags
-        new_dim_tags = parse_array_dim_tags(dim_tags,
+        new_dim_tags = tuple(parse_array_dim_tags(dim_tags,
                 n_axes=ary.num_user_axes(),
                 use_increasing_target_axes=ary.max_target_axes > 1,
-                dim_names=ary.dim_names)
+                dim_names=ary.dim_names))
 
-        ary = ary.copy(dim_tags=tuple(new_dim_tags))
+        assert isinstance(ary, (ArrayArg, TemporaryVariable))
+        new_layout = _layout_from_parsed_dim_tags(ary, new_dim_tags)
+        if new_layout is None:
+            # Shape not yet known, or a case only the legacy path handles
+            # (images, unchecked shapes): defer to the pending-request
+            # machinery.
+            ary = ary.copy(dim_tags=new_dim_tags)
+        else:
+            ary = _with_layout(ary, new_layout)
 
         kernel = achng.with_changed_array(ary)
+
+    return kernel
+
+
+def _with_layout(ary: ArrayT, layout: ArrayLayout) -> ArrayT:
+    """Return *ary* with its layout replaced by *layout*, aligned to and
+    validated against the array's logical shape."""
+    from loopy.kernel.layout import validate_layout
+
+    shape = ary.array.shape
+    if shape is not auto:
+        assert isinstance(shape, nisl.Set)
+        layout = layout.align_to_shape(shape)
+        validate_layout(layout, shape, ary.name)
+
+    return cast("ArrayT", ary.copy(
+            array=replace(ary.array, layout=layout),
+            layout_request=None))
+
+
+def _layout_from_parsed_dim_tags(
+            ary: ArrayBase,
+            dim_tags: Sequence[ArrayDimImplementationTag],
+        ) -> ArrayLayout | None:
+    """Build a layout for *ary* from parsed legacy *dim_tags* using the
+    layout factories. Return *None* if this is not (yet) possible and the
+    legacy request path in :meth:`loopy.kernel.array.ArrayBase.copy` should
+    be used instead.
+    """
+    from loopy.kernel.array import (
+        ComputedStrideArrayDimTag,
+        FixedStrideArrayDimTag,
+        SeparateArrayArrayDimTag,
+        VectorArrayDimTag,
+    )
+    from loopy.kernel.layout import (
+        make_c_layout,
+        make_f_layout,
+        make_separate_layout,
+        make_strided_layout,
+        make_vector_layout,
+    )
+    from loopy.symbolic import flatten
+    from loopy.typing import is_integer
+
+    array = ary.array
+    if array.shape is auto or array.axis_order is auto:
+        return None
+    if ary.is_image or array.is_unchecked:
+        return None
+
+    axis_names = array.axis_names
+    if len(dim_tags) != len(axis_names):
+        raise LoopyError(
+                f"array '{ary.name}': got {len(dim_tags)} axis tags for "
+                f"{len(axis_names)} axes")
+
+    req = ary.layout_request
+    if req is not None and req.extents is not None:
+        origins: tuple[ArithmeticExpression, ...] = (0,)*len(req.extents)
+        extents: tuple[ArithmeticExpression, ...] = req.extents
+    else:
+        box = array.box()
+        if box is None:
+            raise LoopyError(
+                    f"array '{ary.name}': tag_array_axes requires a box-shaped "
+                    f"logical shape, got '{array.shape}'. Use "
+                    "loopy.set_array_layout to specify the layout of a "
+                    "non-box shape.")
+        origins = tuple(o for o, _ in box)
+        extents = tuple(e for _, e in box)
+
+    # {{{ physical extents and offset carried over from the current state
+
+    if req is not None:
+        storage_extents = (req.storage_shape if req.storage_shape is not None
+                           else extents)
+        offset = req.offset
+    else:
+        storage_extents = ary._layout_storage_shape() or extents
+        offset = ary.offset
+    if offset is None:
+        offset = 0
+    if isinstance(offset, str):
+        from pymbolic import var
+        offset = var(offset)
+
+    # }}}
+
+    sep_axes = [i for i, t in enumerate(dim_tags)
+                if isinstance(t, SeparateArrayArrayDimTag)]
+    vec_axes = [i for i, t in enumerate(dim_tags)
+                if isinstance(t, VectorArrayDimTag)]
+    stride_axes = [i for i, t in enumerate(dim_tags)
+                   if isinstance(t, (FixedStrideArrayDimTag,
+                                     ComputedStrideArrayDimTag))]
+
+    for i in sep_axes:
+        if not is_integer(extents[i]):
+            # Let the legacy path report this (it does so lazily).
+            return None
+
+    if len(vec_axes) > 1:
+        raise LoopyError(f"array '{ary.name}' may only have one vector-tagged "
+                         "axis")
+
+    for i in stride_axes:
+        if cast("FixedStrideArrayDimTag", dim_tags[i]).target_axis != 0:
+            raise LoopyError(f"array '{ary.name}': only images support "
+                             "multiple target axes")
+
+    # {{{ vector size: strides and offset of the child are in vector units
+
+    vec_len = 1
+    vec_size = 1
+    if vec_axes:
+        (vi,) = vec_axes
+        if not is_integer(extents[vi]):
+            raise LoopyError(
+                    f"array '{ary.name}': vector axis {vi} must have a "
+                    f"constant integer length, got '{extents[vi]}'")
+        vec_len = int(cast("int", extents[vi]))
+        # FIXME: OpenCL-specific vector ABI, as in legacy dim tags
+        vec_size = 4 if vec_len == 3 else vec_len
+
+    def to_vector_units(s: ArithmeticExpression | type[auto]
+                        ) -> ArithmeticExpression | type[auto]:
+        if s is auto or vec_size == 1:
+            return s
+        if is_integer(s):
+            if s % vec_size:
+                raise LoopyError(f"array '{ary.name}': stride/offset {s} is "
+                                 f"not divisible by the vector size {vec_size}")
+            return s // vec_size
+        return p.FloorDiv(cast("ArithmeticExpression", s), vec_size)
+
+    # }}}
+
+    # {{{ terminal rectangular layout
+
+    st_names = [axis_names[i] for i in stride_axes]
+    st_extents = [storage_extents[i] for i in stride_axes]
+    st_origins = [origins[i] for i in stride_axes]
+    base_offset = to_vector_units(
+            cast("ArithmeticExpression | type[auto]", offset))
+
+    computed = [cast("ComputedStrideArrayDimTag", dim_tags[i])
+                for i in stride_axes]
+    all_computed_unpadded = all(
+            isinstance(t, ComputedStrideArrayDimTag) and t.pad_to is None
+            for t in computed)
+    nesting = [t.layout_nesting_level for t in computed]
+
+    if all_computed_unpadded and nesting == sorted(nesting, reverse=True):
+        # last axis fastest
+        terminal = make_c_layout(st_names, st_extents, st_origins, base_offset)
+    elif all_computed_unpadded and nesting == sorted(nesting):
+        terminal = make_f_layout(st_names, st_extents, st_origins, base_offset)
+    else:
+        strides: list[ArithmeticExpression | type[auto]] = [auto]*len(stride_axes)
+        order = sorted(
+                (k for k, t in enumerate(computed)
+                 if t.layout_nesting_level is not None),
+                key=lambda k: cast("int", computed[k].layout_nesting_level))
+        stride_so_far: ArithmeticExpression | None = 1
+        for k in order:
+            tag = dim_tags[stride_axes[k]]
+            if isinstance(tag, ComputedStrideArrayDimTag):
+                if stride_so_far is None:
+                    raise LoopyError(
+                            f"array '{ary.name}': unable to determine a fixed "
+                            f"stride for axis {stride_axes[k]} because it is "
+                            "nested outside of an 'auto' stride axis")
+                strides[k] = stride_so_far
+                stride_so_far = flatten(stride_so_far * st_extents[k])
+                if tag.pad_to is not None:
+                    stride_so_far = flatten(
+                            -(-cast("Any", stride_so_far) // tag.pad_to)
+                            * tag.pad_to)
+            else:
+                assert isinstance(tag, FixedStrideArrayDimTag)
+                strides[k] = to_vector_units(tag.stride)
+                stride_so_far = (None if tag.stride is auto
+                                 else cast("ArithmeticExpression", strides[k]))
+        for k, t in enumerate(computed):
+            if t.layout_nesting_level is None:
+                assert isinstance(t, FixedStrideArrayDimTag)
+                strides[k] = to_vector_units(t.stride)
+
+        terminal = make_strided_layout(
+                st_names, st_extents, strides, st_origins, base_offset)
+
+    # }}}
+
+    result: ArrayLayout = terminal
+    if vec_axes:
+        (vi,) = vec_axes
+        result = make_vector_layout(
+                axis_names[vi], vec_len, terminal, axis_names=axis_names)
+
+    if sep_axes:
+        result = make_separate_layout(
+                [axis_names[i] for i in sep_axes],
+                [int(cast("int", extents[i])) for i in sep_axes],
+                result, axis_names=axis_names)
+
+    return result
+
+# }}}
+
+
+# {{{ set_array_layout
+
+@for_each_kernel
+def set_array_layout(
+            kernel: LoopKernel,
+            ary_names: str | Sequence[str],
+            layout: ArrayLayout,
+        ) -> LoopKernel:
+    """Replace the layout of the arrays (arguments or temporaries)
+    *ary_names* by *layout*.
+
+    *layout* must be one of the :ref:`array layouts <array-layouts>`, such as
+    those produced by :func:`~loopy.kernel.layout.make_c_layout`,
+    :func:`~loopy.kernel.layout.make_linear_layout` or
+    :func:`~loopy.kernel.layout.make_vector_layout`. It is aligned by name
+    to each array's logical shape and validated against it (see
+    :func:`loopy.kernel.layout.validate_layout`). Its expressions refer
+    to the array's logical axis names (see
+    :attr:`loopy.kernel.array_value.Array.axis_order`) and to kernel
+    parameters. Injectivity of the layout is not checked; it is the caller's
+    responsibility.
+
+    If the array's shape is not yet known (:class:`loopy.auto`), the layout is
+    stored without validation.
+
+    :arg ary_names: a comma-separated string or a sequence of array names.
+
+    .. versionadded:: 2026.1
+    """
+    from loopy.kernel.layout import (
+        ImageLayout,
+        InstancedLayout,
+        LinearLayout,
+        RectangularLayout,
+        SeparateLayout,
+        VectorLayout,
+    )
+    from loopy.kernel.tools import ArrayChanger
+
+    if not isinstance(layout, (LinearLayout, RectangularLayout, ImageLayout,
+                               VectorLayout, SeparateLayout, InstancedLayout)):
+        raise TypeError(f"layout must be an array layout, got '{type(layout)}'")
+
+    if isinstance(ary_names, str):
+        ary_names = [ary_name.strip() for ary_name in ary_names.split(",")]
+
+    for ary_name in ary_names:
+        achng = ArrayChanger(kernel, ary_name)
+        ary = achng.get()
+        if not isinstance(ary, (ArrayArg, TemporaryVariable)):
+            raise LoopyError(f"'{ary_name}' is not an array")
+        if ary.array.axis_order is auto:
+            raise LoopyError(f"array '{ary_name}': cannot set a layout on an "
+                             "array of unknown rank")
+        kernel = achng.with_changed_array(_with_layout(ary, layout))
 
     return kernel
 

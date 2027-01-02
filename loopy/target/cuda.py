@@ -41,8 +41,6 @@ from loopy.kernel.array import ArrayBase, FixedStrideArrayDimTag, VectorArrayDim
 from loopy.kernel.data import (
     AddressSpace,
     ArrayArg,
-    ConstantArg,
-    ImageArg,
     TemporaryVariable,
 )
 from loopy.kernel.function_interface import ScalarCallable
@@ -498,7 +496,7 @@ class CUDACASTBuilder(CFamilyASTBuilder):
 
         return arg_decl
 
-    def get_constant_arg_declarator(self, arg: ConstantArg) -> Declarator:
+    def get_constant_arg_declarator(self, arg: ArrayArg) -> Declarator:
         from cgen import RestrictPointer
         from cgen.cuda import CudaConstant
 
@@ -506,7 +504,7 @@ class CUDACASTBuilder(CFamilyASTBuilder):
         return CudaConstant(RestrictPointer(self.get_array_base_declarator(arg)))
 
     def get_image_arg_declarator(
-            self, arg: ImageArg, is_written: bool) -> Declarator:
+            self, arg: ArrayArg, is_written: bool) -> Declarator:
         raise NotImplementedError("not yet: texture arguments in CUDA")
 
     def emit_temp_var_decl_for_tv_with_base_storage(self,
@@ -517,7 +515,6 @@ class CUDACASTBuilder(CFamilyASTBuilder):
         from loopy.target.c import POD, _ConstPointer, _ConstRestrictPointer
 
         assert tv.base_storage is not None
-        ecm = codegen_state.expression_to_code_mapper
 
         cast_decl: Declarator = POD(self, tv.dtype, "")
         temp_var_decl: Declarator = POD(self, tv.dtype, tv.name)
@@ -537,8 +534,11 @@ class CUDACASTBuilder(CFamilyASTBuilder):
         cast_tp, cast_d = cast_decl.get_decl_pair()
         return Initializer(
             temp_var_decl,
-            "({} {}) ({} + {})".format(
-                " ".join(cast_tp), cast_d, tv.base_storage, ecm(tv.offset)
+            # The temporary's offset into its base storage is part of the
+            # element index produced by its layout, so the pointer is
+            # declared to point at the start of the base storage.
+            "({} {}) ({})".format(
+                " ".join(cast_tp), cast_d, tv.base_storage
             ),
         )
 

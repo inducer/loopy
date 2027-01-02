@@ -1133,20 +1133,6 @@ def infer_unknown_types_for_a_single_kernel(
     end_time = time.time()
     logger.debug("type inference took %.2f seconds", end_time - start_time)
 
-    if kernel._separation_info():
-        sep_names: set[str] = set(kernel._separation_info()) | {
-            name
-            for sep_info in kernel._separation_info().values()
-            for name in sep_info.subarray_names.values()
-            }
-
-        touched_sep_names = sep_names & touched_variable_names
-        if touched_sep_names:
-            raise LoopyError("Type inference must not touch variables subject to "
-                    "separation after separation has been performed. "
-                    "Untyped separation-related variables: "
-                    f"{', '.join(touched_sep_names)}")
-
     pre_type_specialized_knl = unexpanded_kernel.copy(
             temporary_variables=new_temp_vars,
             args=[new_arg_dict[arg.name] for arg in kernel.args],

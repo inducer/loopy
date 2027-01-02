@@ -58,7 +58,8 @@ if TYPE_CHECKING:
 
     from pymbolic.typing import Expression
 
-    from loopy.kernel.data import ArrayArg, _ArraySeparationInfo
+    from loopy.kernel.data import ArrayArg
+    from loopy.kernel.layout import ParameterEquation, RuntimeArrayInterface
     from loopy.schedule.tools import KernelArgInfo
     from loopy.translation_unit import TranslationUnit
 
@@ -75,7 +76,8 @@ class SeparateArrayPackingController:
     It also repacks outgoing arrays of this type back into an object array.
     """
 
-    def __init__(self, packing_info: dict[str, _ArraySeparationInfo]) -> None:
+    def __init__(self, packing_info: Mapping[
+                str, Sequence[tuple[tuple[int, ...], str]]]) -> None:
         # These must work to index tuples if 1D.
         def untuple_length_1_indices(
                 ind: tuple[int, ...]) -> int | tuple[int, ...]:
@@ -87,9 +89,9 @@ class SeparateArrayPackingController:
         self.packing_info = {
                 name: {
                     untuple_length_1_indices(ind): sep_name
-                    for ind, sep_name in sep_info.subarray_names.items()
+                    for ind, sep_name in objects
                     }
-                for name, sep_info in packing_info.items()
+                for name, objects in packing_info.items()
                 }
 
     def __call__(self, kernel_kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -115,6 +117,58 @@ def _str_to_expr(name_or_expr: str | Expression) -> Expression:
         return var(name_or_expr)
     else:
         return name_or_expr
+
+
+def get_arg_runtime_interface(
+            kernel: LoopKernel, arg: object
+            ) -> RuntimeArrayInterface | None:
+    """Return the host-array interface of *arg* as seen by the runtime
+    wrappers, or *None* if *arg* is not an (non-image) array argument or its
+    layout defines no host-array ABI (see
+    :func:`loopy.kernel.layout.runtime_interface`).
+    """
+    from loopy.kernel.data import ArrayArg
+    if not isinstance(arg, ArrayArg) or arg.is_image:
+        return None
+    return arg.array.runtime_interface(arg.dtype, kernel.target)
+
+
+def runtime_host_shape(
+            rt_iface: RuntimeArrayInterface
+            ) -> tuple[Expression | None, ...] | None:
+    """Return the host-array shape of *rt_iface*, with *None* for an axis of
+    unknown extent, or *None* altogether if no extent is known (an unchecked
+    array, e.g. one declared with legacy ``shape=None``).
+    """
+    shape = rt_iface.physical_shape
+    if shape is None:
+        return None
+    if shape and all(extent is None for extent in shape):
+        return None
+    return shape
+
+
+_EQUATION_KIND_PRIORITY = {"shape": 0, "stride": 1, "offset": 2}
+
+
+def _parameter_equation_lhs(
+            eqn: ParameterEquation, ary_name: str, itemsize: int
+            ) -> Expression:
+    """Return the expression (in the wrapper's namespace) for the observed
+    runtime value that *eqn* equates with its right-hand side."""
+    ary = var(ary_name)
+    if eqn.kind == "shape":
+        assert eqn.axis is not None
+        return ary.attr("shape")[eqn.axis]
+    elif eqn.kind == "stride":
+        assert eqn.axis is not None
+        return var("_lpy_even_div")(ary.attr("strides")[eqn.axis], itemsize)
+    elif eqn.kind == "offset":
+        return var("_lpy_even_div_none")(
+                var("getattr")(ary, var('"offset"'), var("None")),
+                itemsize)
+    else:
+        raise ValueError(f"unknown parameter equation kind: '{eqn.kind}'")
 
 
 @dataclass(frozen=True)
@@ -170,8 +224,6 @@ class ExecutionWrapperGeneratorBase(ABC):
             self, gen: CodeGenerator, kernel: LoopKernel, kai: KernelArgInfo
             ) -> None:
         from loopy.diagnostic import ParameterFinderWarning
-        from loopy.kernel.array import get_strides
-        from loopy.kernel.data import ArrayArg
         from loopy.symbolic import DependencyMapper, StringifyMapper
         dep_map: DependencyMapper[[]] = DependencyMapper()
 
@@ -179,74 +231,73 @@ class ExecutionWrapperGeneratorBase(ABC):
 
         equations: list[_ArgFindingEquation] = []
 
+        from loopy.kernel.array import get_abi_var_descriptor
         for arg_name in kai.passed_arg_names:
-            arg = kernel.arg_dict[arg_name]
+            arg = get_abi_var_descriptor(kernel, arg_name)
+            rt_iface = get_arg_runtime_interface(kernel, arg)
+            if rt_iface is None:
+                # No host-array ABI: nothing can be learned from this array.
+                continue
+
             assert arg.dtype is not None
-            if isinstance(arg, ArrayArg):
-                assert arg.shape is not auto
-                if isinstance(arg.shape, tuple):
-                    for axis_nr, shape_i in enumerate(arg.shape):
-                        if shape_i is not None:
-                            equations.append(
-                                _ArgFindingEquation(
-                                    lhs=var(arg.name).attr("shape")[axis_nr],
-                                    rhs=shape_i,
-                                    order=0,
-                                    based_on_names=frozenset({arg.name})))
+            itemsize = arg.dtype.itemsize
+            host_shape = runtime_host_shape(rt_iface)
 
-                strides = get_strides(arg)
-                for axis_nr, stride_i in enumerate(strides):
-                    if stride_i is not None:
-                        equations.append(
-                                _ArgFindingEquation(
-                                    lhs=var("_lpy_even_div")(
-                                        var(arg.name).attr("strides")[axis_nr],
-                                        arg.dtype.itemsize),
-                                    rhs=_str_to_expr(stride_i),
-                                    order=0,
-                                    based_on_names=frozenset({arg.name}),
-                                    ))
-
-                        if not arg.is_input and isinstance(arg.shape, tuple):
-                            # If no value was found by other means, provide
-                            # C-contiguous default strides for output-only
-                            # arguments.
-                            equations.append(
-                                    _ArgFindingEquation(
-                                        lhs=(integer_expr_or_err(strides[axis_nr + 1])
-                                             * integer_expr_or_err(
-                                                            arg.shape[axis_nr + 1]))
-                                        if axis_nr + 1 < len(strides)
-                                        else 1,
-                                        rhs=_str_to_expr(stride_i),
-                                        # Find strides from last dim to first,
-                                        # starting at order=1 so that shape
-                                        # parameters (found above) are
-                                        # available.
-                                        order=len(strides) - axis_nr,
-                                        based_on_names=frozenset(),
-                                        ))
-
-                if arg.offset is not None:
-                    equations.extend((
+            # Shape facts come first: when an unknown can be found from
+            # several facts of one array, the first one is used, and strides
+            # are unreliable (e.g. for length-0/1 axes).
+            for eqn in sorted(rt_iface.equations,
+                              key=lambda eqn: _EQUATION_KIND_PRIORITY[eqn.kind]):
+                equations.append(
                         _ArgFindingEquation(
-                            lhs=var("_lpy_even_div_none")(
-                                var("getattr")(
-                                    var(arg.name), var('"offset"'), var("None")),
-                                arg.dtype.itemsize),
-                            rhs=arg.offset,
+                            lhs=_parameter_equation_lhs(eqn, arg.name, itemsize),
+                            rhs=_str_to_expr(eqn.expr),
                             order=0,
-                            based_on_names=frozenset([arg.name]),
-                            ),
+                            based_on_names=frozenset({arg.name})))
 
-                        # If no value was found by other means, default to zero.
+                if eqn.kind == "stride" and not arg.is_input \
+                        and host_shape is not None \
+                        and None not in host_shape:
+                    # If no value was found by other means, provide
+                    # C-contiguous default strides for output-only
+                    # arguments.
+                    assert eqn.axis is not None
+                    assert rt_iface.strides is not None
+                    next_axis = eqn.axis + 1
+                    ndim = len(rt_iface.strides)
+                    if next_axis < ndim:
+                        next_stride = rt_iface.strides[next_axis]
+                        if next_stride is auto:
+                            continue
+                        default_stride: Expression = (
+                                integer_expr_or_err(
+                                    cast("Expression", next_stride))
+                                * integer_expr_or_err(
+                                    cast("Expression", host_shape[next_axis])))
+                    else:
+                        default_stride = 1
+
+                    equations.append(
+                            _ArgFindingEquation(
+                                lhs=default_stride,
+                                rhs=_str_to_expr(eqn.expr),
+                                # Find strides from last dim to first,
+                                # starting at order=1 so that shape
+                                # parameters (found above) are
+                                # available.
+                                order=ndim - eqn.axis,
+                                based_on_names=frozenset(),
+                                ))
+
+                elif eqn.kind == "offset":
+                    # If no value was found by other means, default to zero.
+                    equations.append(
                         _ArgFindingEquation(
                             lhs=0,
-                            rhs=arg.offset,
+                            rhs=_str_to_expr(eqn.expr),
                             order=1,
                             based_on_names=frozenset(),
-                            )
-                    ))
+                            ))
 
         # }}}
 
@@ -364,6 +415,9 @@ class ExecutionWrapperGeneratorBase(ABC):
         gen("")
 
         for arg_name in kai.passed_arg_names:
+            if arg_name not in kernel.arg_dict:
+                # (a storage object of a separate array)
+                continue
             arg = kernel.arg_dict[arg_name]
             if not isinstance(arg, ValueArg):
                 continue
@@ -390,10 +444,13 @@ class ExecutionWrapperGeneratorBase(ABC):
 
     def handle_alloc(
             self, gen: CodeGenerator, arg: ArrayArg,
+            rt_iface: RuntimeArrayInterface,
             strify: Callable[[Expression | tuple[Expression]], str],
             skip_arg_checks: bool) -> None:
         """
-        Handle allocation of non-specified arguments for C-execution
+        Generate code allocating the unsupplied output argument *arg*,
+        according to its runtime array interface *rt_iface* (whose
+        physical shape is fully known).
         """
         raise NotImplementedError()
 
@@ -431,7 +488,7 @@ class ExecutionWrapperGeneratorBase(ABC):
         options = kernel.options
         import loopy as lp
         from loopy.kernel.array import ArrayBase
-        from loopy.kernel.data import ImageArg
+        from loopy.kernel.data import is_image_arg
         from loopy.symbolic import StringifyMapper
         from loopy.types import NumpyType
 
@@ -447,9 +504,10 @@ class ExecutionWrapperGeneratorBase(ABC):
 
         strify = StringifyMapper()
 
+        from loopy.kernel.array import get_abi_var_descriptor
         for arg_name in kai.passed_arg_names:
-            arg = kernel.arg_dict[arg_name]
-            is_written = arg.name in kernel.get_written_variables()
+            arg = get_abi_var_descriptor(kernel, arg_name)
+            is_written = arg_name in kai.written_names
 
             if not isinstance(arg, ArrayBase):
                 args.append(arg.name)
@@ -468,7 +526,7 @@ class ExecutionWrapperGeneratorBase(ABC):
                             'be supplied")' % arg.name)
                     gen("")
 
-            if (is_written and isinstance(arg, ImageArg)
+            if (is_written and is_image_arg(arg)
                     and not options.skip_arg_checks):
                 gen("if %s is None:" % arg.name)
                 with Indentation(gen):
@@ -476,7 +534,22 @@ class ExecutionWrapperGeneratorBase(ABC):
                             'be supplied")' % arg.name)
                     gen("")
 
-            if is_written and arg.shape is None and not options.skip_arg_checks:
+            is_host_array = isinstance(arg, lp.ArrayArg) and not arg.is_image
+            rt_iface = get_arg_runtime_interface(kernel, arg)
+            host_shape = (None if rt_iface is None
+                          else runtime_host_shape(rt_iface))
+
+            if (is_written and is_host_array and rt_iface is None
+                    and not options.skip_arg_checks):
+                gen("if %s is None:" % arg.name)
+                with Indentation(gen):
+                    gen("raise RuntimeError(\"written argument '%s' has "
+                            "no runtime array interface and must be "
+                            'supplied")' % arg.name)
+                    gen("")
+
+            elif (is_written and rt_iface is not None and host_shape is None
+                    and not options.skip_arg_checks):
                 gen("if %s is None:" % arg.name)
                 with Indentation(gen):
                     gen("raise RuntimeError(\"written argument '%s' has "
@@ -488,9 +561,9 @@ class ExecutionWrapperGeneratorBase(ABC):
             # {{{ allocate written arrays, if needed
 
             if arg.is_output \
-                    and isinstance(arg, (lp.ArrayArg, lp.ConstantArg)) \
-                    and arg.shape is not None \
-                    and all(si is not None for si in arg.shape):
+                    and rt_iface is not None \
+                    and host_shape is not None \
+                    and all(si is not None for si in host_shape):
 
                 if not isinstance(arg.dtype, NumpyType):
                     raise LoopyError("do not know how to pass arg of type '%s'"
@@ -503,7 +576,7 @@ class ExecutionWrapperGeneratorBase(ABC):
                 gen("if %s is None:" % arg.name)
                 with Indentation(gen):
                     self.handle_alloc(
-                        gen, arg, strify, options.skip_arg_checks)
+                        gen, arg, rt_iface, strify, options.skip_arg_checks)
                     gen("_lpy_made_by_loopy = True")
                     gen("")
 
@@ -511,8 +584,7 @@ class ExecutionWrapperGeneratorBase(ABC):
 
             # {{{ argument checking
 
-            if isinstance(arg, (lp.ArrayArg, lp.ConstantArg)) \
-                    and not options.skip_arg_checks:
+            if is_host_array and not options.skip_arg_checks:
                 if possibly_made_by_loopy:
                     gen("if not _lpy_made_by_loopy:")
                 else:
@@ -535,7 +607,8 @@ class ExecutionWrapperGeneratorBase(ABC):
                         else:
                             return strify(shape_axis)
 
-                    def strify_tuple(t: tuple[Expression, ...] | None) -> str:
+                    def strify_tuple(t: Sequence[Expression | None] | None
+                                     ) -> str:
                         if t is None:
                             return "None"
                         if len(t) == 0:
@@ -549,19 +622,19 @@ class ExecutionWrapperGeneratorBase(ABC):
                             "raise ValueError(\"shape mismatch on argument '%s' "
                             '(got: %%s, expected: %%s)" '
                             "%% (%s.shape, %s))"
-                            % (arg.name, arg.name, strify_tuple(arg.shape)))
+                            % (arg.name, arg.name, strify_tuple(host_shape)))
 
-                    if arg.shape is None:
+                    if host_shape is None:
+                        # no runtime interface or unchecked shape
                         pass
 
-                    elif any(shape_axis is None for shape_axis in arg.shape):
-                        assert isinstance(arg.shape, tuple)
+                    elif any(shape_axis is None for shape_axis in host_shape):
                         gen("if len(%s.shape) != %s:"
-                                % (arg.name, len(arg.shape)))
+                                % (arg.name, len(host_shape)))
                         with Indentation(gen):
                             gen(shape_mismatch_msg)
 
-                        for i, shape_axis in enumerate(arg.shape):
+                        for i, shape_axis in enumerate(host_shape):
                             if shape_axis is None:
                                 continue
 
@@ -571,23 +644,26 @@ class ExecutionWrapperGeneratorBase(ABC):
                                 gen(shape_mismatch_msg)
 
                     else:  # not None, no Nones in tuple
-                        assert isinstance(arg.shape, tuple)
                         gen("if %s.shape != %s:"
-                                % (arg.name, strify(arg.shape)))
+                                % (arg.name, strify_tuple(host_shape)))
                         with Indentation(gen):
                             gen(shape_mismatch_msg)
 
                     # }}}
 
-                    from loopy.kernel.array import get_strides
-                    strides = get_strides(arg)
+                    # {{{ generate stride checking code
 
-                    if strides and arg.dim_tags and arg.shape is not None:
-                        assert isinstance(arg.shape, tuple)
+                    assert rt_iface is None or rt_iface.strides is not None
+                    if (rt_iface is not None
+                            and host_shape is not None
+                            and rt_iface.strides
+                            and all(s_i is not auto for s_i in rt_iface.strides)):
                         itemsize = arg.dtype.numpy_dtype.itemsize
-                        sym_strides = tuple(itemsize*s_i for s_i in strides)
+                        sym_strides = tuple(
+                                itemsize*cast("Expression", s_i)
+                                for s_i in rt_iface.strides)
 
-                        ndim = len(arg.shape)
+                        ndim = len(host_shape)
                         shape = ["_lpy_shape_%d" % i for i in range(ndim)]
                         strides = ["_lpy_stride_%d" % i for i in range(ndim)]
 
@@ -609,7 +685,11 @@ class ExecutionWrapperGeneratorBase(ABC):
                                     "%% (_lpy_got, _lpy_expected))"
                                     % arg.name)
 
-                    if not arg.offset:
+                    # }}}
+
+                    # Arrays without a runtime interface have no notion of
+                    # a host offset: refuse offsets for them, too.
+                    if rt_iface is None or not rt_iface.offset:
                         gen(f"if hasattr({arg.name}, 'offset') and {arg.name}.offset:")
                         with Indentation(gen):
                             gen("raise ValueError(\"Argument '%s' does not "
@@ -624,7 +704,7 @@ class ExecutionWrapperGeneratorBase(ABC):
                 gen("del _lpy_made_by_loopy")
                 gen("")
 
-            if isinstance(arg, (lp.ArrayArg, lp.ConstantArg)):
+            if is_host_array:
                 args.append(self.get_arg_pass(arg))
             else:
                 args.append(arg.name)
@@ -773,8 +853,8 @@ class ExecutorBase:
     entrypoint: str
     input_array_names: AbstractSet[str]
     has_runtime_typed_args: bool
-    separated_entry_knl: LoopKernel
-    sep_info: dict[str, _ArraySeparationInfo]
+    sep_objects: dict[str, tuple[tuple[tuple[int, ...], str], ...]]
+    sep_object_to_parent: dict[str, str]
 
     def __init__(self, t_unit: TranslationUnit, entrypoint: str):
         self.t_unit = t_unit
@@ -786,23 +866,33 @@ class ExecutorBase:
         from loopy import ArrayArg
         self.input_array_names = {
             arg.name for arg in kernel.args
-            if arg.is_input and isinstance(arg, ArrayArg)}
+            if arg.is_input and isinstance(arg, ArrayArg) and not arg.is_image}
 
         self.has_runtime_typed_args = any(arg.dtype is None for arg in kernel.args)
 
-        # We're doing this ahead of time to learn about array separation.
-        # This will be done again as part of preprocessing below, and we're
-        # betting that it happens consistently both times. (No reason it wouldn't,
-        # but it is done redundantly.) We can't *use* the result of this
-        # because we need to do the 'official' array separation after type
-        # inference has completed.
-        from loopy.preprocess import make_arrays_for_sep_arrays
-        self.separated_entry_knl = make_arrays_for_sep_arrays(
-                self.t_unit[self.entrypoint])
+        # Separate arrays are passed by the user either as their storage
+        # objects (by name) or packed under the name of the logical array.
+        # Storage objects only exist in signatures and wrappers (late
+        # lowering of SeparateLayout).
+        from loopy.kernel.array import (
+            resolve_pending_separate_layout,
+            separate_object_names,
+        )
+        self.sep_objects = {}
+        for arg in kernel.args:
+            if isinstance(arg, ArrayArg):
+                objs = separate_object_names(
+                        resolve_pending_separate_layout(arg))
+                if objs is not None:
+                    self.sep_objects[arg.name] = objs
+        self.sep_object_to_parent = {
+                obj_name: name
+                for name, objs in self.sep_objects.items()
+                for _, obj_name in objs}
 
-        self.sep_info = self.separated_entry_knl._separation_info()
-        if self.sep_info:
-            self.packing_controller = SeparateArrayPackingController(self.sep_info)
+        if self.sep_objects:
+            self.packing_controller = SeparateArrayPackingController(
+                    self.sep_objects)
         else:
             self.packing_controller = None
 
@@ -814,8 +904,11 @@ class ExecutorBase:
         # See discussion at
         # https://github.com/inducer/loopy/pull/160#issuecomment-867761204
         # and links therin for context.
-        if not self.input_array_names <= set(input_args):
-            missing_args = self.input_array_names - set(input_args)
+        present = set(input_args)
+        present |= {name for name, objs in self.sep_objects.items()
+                    if all(obj_name in present for _, obj_name in objs)}
+        if not self.input_array_names <= present:
+            missing_args = self.input_array_names - present
             kernel = self.t_unit[self.entrypoint]
             raise LoopyError(
                 f"Kernel {kernel.name}() missing required array input arguments: "
@@ -830,19 +923,6 @@ class ExecutorBase:
 
         if arg_to_dtype:
             entry_knl = t_unit[self.entrypoint]
-
-            # FIXME: This is not so nice. This transfers types from the
-            # subarrays of sep-tagged arrays to the 'main' array, because
-            # type inference fails otherwise.
-            mm = arg_to_dtype.mutate()
-            for name, sep_info in self.sep_info.items():
-                if entry_knl.arg_dict[name].dtype is None:
-                    for sep_name in sep_info.subarray_names.values():
-                        if sep_name in arg_to_dtype:
-                            mm[name] = arg_to_dtype[sep_name]
-                            del mm[sep_name]
-
-            arg_to_dtype = mm.finish()
 
             from loopy.kernel.tools import add_dtypes
             t_unit = t_unit.with_kernel(add_dtypes(entry_knl, arg_to_dtype))
@@ -887,10 +967,13 @@ class ExecutorBase:
         if not self.has_runtime_typed_args:
             return None
 
-        arg_dict = self.separated_entry_knl.arg_dict
+        arg_dict = self.t_unit[self.entrypoint].arg_dict
         arg_to_dtype = {}
         for arg_name, val in kwargs.items():
-            arg = arg_dict[arg_name]
+            # Types of storage objects of separate arrays are those of the
+            # (logical) array.
+            name = self.sep_object_to_parent.get(arg_name, arg_name)
+            arg = arg_dict[name]
 
             if arg.dtype is None and val is not None:
                 try:
@@ -898,7 +981,7 @@ class ExecutorBase:
                 except AttributeError:
                     pass
                 else:
-                    arg_to_dtype[arg_name] = NumpyType(dtype)
+                    arg_to_dtype[name] = NumpyType(dtype)
 
         return constantdict(arg_to_dtype)
 

@@ -30,23 +30,33 @@ from warnings import warn
 from constantdict import constantdict
 from typing_extensions import Self, override
 
+import namedisl as nisl
 import pymbolic.primitives as p
+from namedisl import DimType
 
 from loopy.diagnostic import LoopyError
 from loopy.kernel.array import ArrayBase, ArrayDimImplementationTag
+from loopy.kernel.array_value import Array
 from loopy.kernel.data import AddressSpace, ArrayArg, KernelArgument, ValueArg
-from loopy.symbolic import DependencyMapper, SubArrayRef, WalkMapper
+from loopy.symbolic import SubArrayRef, WalkMapper
+from loopy.typing import auto, is_integer
 
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping, Sequence, Set as AbstractSet
+    from collections.abc import (
+        Callable,
+        Iterator,
+        Mapping,
+        Sequence,
+        Set as AbstractSet,
+    )
 
-    import namedisl as nisl
     from pymbolic.typing import ArithmeticExpression, Expression
 
     from loopy.codegen import CodeGenerationState
     from loopy.kernel import LoopKernel
     from loopy.kernel.instruction import CallInstruction
+    from loopy.kernel.layout import ArrayLayout
     from loopy.target import TargetBase
     from loopy.translation_unit import (
         CallableId,
@@ -63,6 +73,9 @@ __doc__ = """
 .. autoclass:: ArgDescriptor
 .. autoclass:: ValueArgDescriptor
 .. autoclass:: ArrayArgDescriptor
+.. autofunction:: make_array_arg_descriptor
+.. autofunction:: get_sub_array_ref_array
+.. autofunction:: rename_array_axes
 
 .. currentmodule:: loopy
 
@@ -118,61 +131,106 @@ class ArrayArgDescriptor(ArgDescriptor):
     Records information about an array argument to an in-kernel callable.
 
     To be passed to and returned from :meth:`~loopy.InKernelCallable.with_descrs`,
-    and used for matching shape and address space of caller and callee kernels.
+    and used for matching shape and layout of caller and callee kernels.
 
-    .. autoattribute:: shape
+    .. autoattribute:: array
     .. autoattribute:: address_space
+    .. autoattribute:: shape
     .. autoattribute:: dim_tags
 
     .. automethod:: map_expr
     .. automethod:: depends_on
+
+    .. versionchanged:: 2026.1
+
+        The descriptor now holds an :class:`~loopy.kernel.array_value.Array`
+        (logical shape plus layout) in :attr:`array`. :attr:`shape` and
+        :attr:`dim_tags` are read-only compatibility views. Construct
+        descriptors from legacy ``shape``/``dim_tags`` values with
+        :func:`make_array_arg_descriptor`. A descriptor whose shape is not
+        yet known is not represented at all (i.e. it is left out of
+        ``arg_id_to_descr``); ``shape=None`` is not a valid descriptor.
     """
 
-    shape: ShapeType | None
+    array: Array
+    """The logical shape and layout of the argument, as seen by the callee.
+    Logical axis names are positional placeholders
+    (:func:`~loopy.symbolic.get_default_shape_axis_name`) for descriptors
+    computed from :class:`~loopy.SubArrayRef`\\ s; they are renamed to the
+    callee argument's axis names in :meth:`CallableKernel.with_descrs`.
+    Free names (parameters) in the shape and layout are in the namespace of
+    the kernel the descriptor currently belongs to (caller or callee), see
+    :meth:`map_expr`."""
+
     address_space: AddressSpace
-    dim_tags: Sequence[ArrayDimImplementationTag] | None
-    """See :ref:`data-dim-tags`."""
+    """Transitional: the address space of the storage the argument refers to.
+    This will become derivable from :attr:`array` (via its layout's storage
+    kind) once storage-instance layouts are produced for local and private
+    arrays."""
 
     if __debug__:
         def __post_init__(self) -> None:
-            # {{{ sanity checks
+            if not isinstance(self.array, Array):
+                raise TypeError("ArrayArgDescriptor.array must be an Array, "
+                        f"got '{type(self.array).__name__}'. To construct a "
+                        "descriptor from legacy shape/dim_tags, use "
+                        "make_array_arg_descriptor().")
+            if self.array.shape is auto:
+                raise LoopyError("ArrayArgDescriptor requires a known shape")
 
-            from loopy.kernel.array import ArrayDimImplementationTag
-            from loopy.typing import auto
+    # {{{ compatibility views
 
-            assert isinstance(self.shape, tuple) or self.shape in [None, auto]
-            assert isinstance(self.dim_tags, tuple) or self.dim_tags is None
+    @property
+    def shape(self) -> ShapeType | None:
+        """Deprecated compatibility view: the extents of the zero-based box
+        shape as a tuple, or *None* for an unchecked (universe) shape.
+        Use ``descr.array.rectangular_shape()`` instead.
 
-            if self.dim_tags:
-                # FIXME: at least vector dim tags should be supported
-                assert all(isinstance(dim_tag, ArrayDimImplementationTag)
-                           for dim_tag in self.dim_tags)
+        :raises LoopyError: if the shape is not a zero-based box.
+        """
+        if self.array.is_unchecked:
+            return None
+        return self.array.rectangular_shape()
 
-            # }}}
+    @property
+    def dim_tags(self) -> tuple[ArrayDimImplementationTag, ...] | None:
+        """Deprecated compatibility view of the layout as legacy dim tags
+        (see :ref:`data-dim-tags`), or *None* if the layout has no legacy
+        representation. Use ``descr.array.layout`` or
+        ``descr.array.linear_strides()`` instead."""
+        from loopy.kernel.array_value import dim_tags_from_layout
+        return dim_tags_from_layout(self.array.layout, self.array.axis_order)
+
+    # }}}
 
     @override
     def copy(self, **kwargs: Any) -> Self:
+        legacy = {k: kwargs.pop(k) for k in ("shape", "dim_tags")
+                  if k in kwargs}
+        if legacy:
+            if "array" in kwargs:
+                raise TypeError("may not pass legacy 'shape'/'dim_tags' "
+                                "together with 'array'")
+            shape = legacy.get("shape", self.shape)
+            dim_tags = legacy.get("dim_tags", self.dim_tags)
+            kwargs["array"] = make_array_arg_descriptor(
+                    shape=shape,
+                    address_space=kwargs.get("address_space",
+                                             self.address_space),
+                    dim_tags=dim_tags).array
         return replace(self, **kwargs)
 
     @override
     def map_expr(self, subst_mapper: SubstitutionCallable) -> Self:
         """
-        :returns: an instance of :class:`ArrayArgDescriptor` with its shapes
-            and strides mapped by *subst_mapper*.
+        :returns: an instance of :class:`ArrayArgDescriptor` with free names
+            (parameters) in its shape and layout mapped by *subst_mapper*.
         """
-        if self.shape is not None:
-            new_shape = tuple(subst_mapper(axis_len) for axis_len in self.shape)
-        else:
-            new_shape = None
-
-        if self.dim_tags is not None:
-            new_dim_tags = tuple(
-                dim_tag.map_expr(subst_mapper) for dim_tag in self.dim_tags
-            )
-        else:
-            new_dim_tags = None
-
-        return self.copy(shape=new_shape, dim_tags=new_dim_tags)
+        new_array = self.array.map_expressions(
+                cast("Callable[[Expression], Expression]", subst_mapper))
+        if new_array is self.array:
+            return self
+        return replace(self, array=new_array)
 
     @override
     def depends_on(self) -> frozenset[str]:
@@ -180,20 +238,52 @@ class ArrayArgDescriptor(ArgDescriptor):
         Returns :class:`frozenset` of all the variable names the
         :class:`ArrayArgDescriptor` depends on.
         """
-        from loopy.typing import auto
+        return self.array.depends_on()
 
-        result: set[p.Variable] = set()
-        if self.shape:
-            dep_mapper = DependencyMapper(composite_leaves=False)
-            for axis_len in self.shape:
-                if axis_len not in [None, auto]:
-                    result |= cast("set[p.Variable]", dep_mapper(axis_len))
 
-        if self.dim_tags:
-            for dim_tag in self.dim_tags:
-                result |= dim_tag.depends_on()
+def make_array_arg_descriptor(
+            shape: ShapeType | nisl.Set,
+            address_space: AddressSpace,
+            dim_tags: Sequence[ArrayDimImplementationTag] | str | None = None,
+            axis_names: Sequence[str] | None = None,
+        ) -> ArrayArgDescriptor:
+    """Construct an :class:`ArrayArgDescriptor` from the legacy
+    ``shape``/``address_space``/``dim_tags`` spelling.
 
-        return frozenset(var.name for var in result)
+    :arg shape: a tuple of extents (or anything else accepted by
+        :func:`loopy.kernel.shape.make_shape`). *None* (an unknown shape) is
+        not accepted: leave such arguments out of ``arg_id_to_descr``.
+    :arg dim_tags: legacy dim tags with fixed strides, or *None* for a
+        C-contiguous layout.
+    """
+    from loopy.kernel.array import build_array_from_legacy
+
+    if shape is None or shape is auto:
+        raise LoopyError("an array argument descriptor requires a known "
+                         "shape; leave arguments of unknown shape out of "
+                         "arg_id_to_descr instead of passing shape=None")
+
+    from loopy.kernel.array_value import make_array
+    if isinstance(shape, (tuple, list)) or is_integer(shape) or isinstance(
+            shape, (str, p.ExpressionNode)):
+        if not isinstance(shape, (tuple, list)):
+            shape = (shape,)
+        array, request = build_array_from_legacy(
+                "<argument descriptor>",
+                shape=tuple(shape),
+                dim_tags=dim_tags if dim_tags is not None else None,
+                order="C" if dim_tags is None else None,
+                dim_names=axis_names)
+        if request is not None or array.layout is auto:
+            raise LoopyError("could not determine a layout for argument "
+                             f"descriptor with shape {shape} and dim tags "
+                             f"{dim_tags} (strides must be fixed)")
+    else:
+        if dim_tags is not None:
+            raise LoopyError("dim_tags may only be given with a tuple shape")
+        array = make_array(shape, axis_names=axis_names, order="C")
+
+    return ArrayArgDescriptor(array=array, address_space=address_space)
 
 
 @dataclass
@@ -244,62 +334,373 @@ class ExpressionIsScalarChecker(WalkMapper[[]]):
         raise NotImplementedError
 
 
+def _drop_unused_params(s: nisl.Set) -> nisl.Set:
+    unused = [pname for pname in sorted(s.space.param_names)
+              if not s.involves_dims([pname])]
+    if unused:
+        s = s.project_out(unused)
+    return s
+
+
+def get_sub_array_ref_array(kernel: LoopKernel, expr: SubArrayRef) -> Array:
+    """Return the :class:`~loopy.kernel.array_value.Array` that a callee sees
+    when it is passed *expr*, an argument of a call in *kernel*.
+
+    The logical axes of the result are named
+    :func:`~loopy.symbolic.get_default_shape_axis_name` ``(k)`` and
+    correspond, in order, to the swept inames of *expr*, shifted so that
+    each swept iname's lower bound becomes zero. The layout is expressed
+    relative to the element addressed at that base point, since that is
+    where the call passes its pointer (see
+    :func:`~loopy.symbolic.get_start_subscript_from_sar`). Free names in the
+    result are parameters of *kernel*.
+
+    :raises LoopyError: if the subscript is not quasi-affine in the swept
+        inames, if the swept domain is not contained in the source array's
+        shape, if the view is not injective (repeats elements), or if the
+        view depends on non-swept inames.
+    """
+    from loopy.kernel.data import ArrayArg, TemporaryVariable
+    from loopy.kernel.layout import (
+        LinearLayout,
+        RectangularLayout,
+        layout_terminal,
+        layout_with_terminal,
+        pullback_layout,
+    )
+    from loopy.kernel.shape import canonicalize_shape, shape_depends_on
+    from loopy.symbolic import (
+        get_default_shape_axis_name,
+        get_dependencies,
+        guarded_pwaff_from_expr,
+        pw_aff_to_expr,
+    )
+
+    aggregate = expr.subscript.aggregate
+    assert isinstance(aggregate, p.Variable)
+    name = aggregate.name
+    ary = kernel.get_var_descriptor(name)
+
+    if not isinstance(ary, (TemporaryVariable, ArrayArg)):
+        raise LoopyError(
+            f"unsupported argument type '{type(ary).__name__}' of '{ary.name}' "
+            "in call statement")
+
+    src = ary.array
+    if src.shape is auto or src.layout is auto or not src.is_resolved:
+        raise LoopyError(
+                f"sub-array reference '{expr}': shape and layout of '{name}' "
+                "must be known (and have fixed strides/offset) to pass it to a "
+                "callable")
+    src_shape = cast("nisl.Set", src.shape)
+
+    swept = tuple(iname.name for iname in expr.swept_inames)
+    if len(set(swept)) != len(swept):
+        raise LoopyError(f"sub-array reference '{expr}': repeated swept inames")
+
+    index_tuple = expr.subscript.index_tuple
+    if len(index_tuple) != src.num_axes:
+        raise LoopyError(
+                f"sub-array reference '{expr}': '{name}' has {src.num_axes} "
+                f"axes, but is subscripted with {len(index_tuple)} indices")
+
+    all_inames = kernel.all_inames()
+    unknown = set(swept) - all_inames
+    if unknown:
+        raise LoopyError(f"sub-array reference '{expr}': swept names "
+                         f"{sorted(unknown)} are not inames")
+
+    # Placeholder names for the callee axes, renamed at the end. These must
+    # not collide with source axis names or any kernel name.
+    vng = kernel.get_var_name_generator()
+    callee_axes = tuple(vng("_lpy_callee_ax") for _ in swept)
+    result_axes = tuple(get_default_shape_axis_name(k)
+                        for k in range(len(swept)))
+
+    # {{{ 1. exact swept-iname domain (with the non-swept inames it involves)
+
+    index_deps: set[str] = set()
+    for idx in index_tuple:
+        index_deps |= get_dependencies(idx)
+    outer_inames = frozenset(index_deps & all_inames) - set(swept)
+    dom = kernel.get_inames_domain(frozenset(swept) | outer_inames)
+    dom = dom.project_out_except(
+            sorted(set(swept) | outer_inames), dim_type=DimType.out)
+    outer_inames = frozenset(dom.space.set_names) - set(swept)
+
+    assumptions = kernel.assumptions.project_out_except(
+            sorted(dom.space.param_names), dim_type=DimType.param)
+    dom = dom & assumptions.add_dims(
+            DimType.param, sorted(dom.space.param_names
+                                  - assumptions.space.param_names))
+
+    # Non-swept inames are fixed for the duration of the call: treat them as
+    # parameters.
+    dom = dom.move_dims(sorted(outer_inames), DimType.param)
+
+    # Shift swept inames so that their lower bounds (as used for the base
+    # pointer, see get_start_subscript_from_sar) become zero.
+    shift: dict[str, ArithmeticExpression] = {}
+    for iname in swept:
+        lb = kernel.get_iname_bounds(iname).lower_bound_pw_aff
+        shift[iname] = cast("ArithmeticExpression", pw_aff_to_expr(lb))
+
+    graph = dom.add_dims(DimType.out, list(callee_axes))
+    gv = graph.var_pw_affs
+    for iname, cax in zip(swept, callee_axes, strict=True):
+        lb_deps = get_dependencies(shift[iname])
+        missing = sorted(set(lb_deps) - graph.space.names)
+        if missing:
+            graph = graph.add_dims(DimType.param, missing)
+            gv = graph.var_pw_affs
+        graph = graph & gv[cax].eq_set(
+                gv[iname] - guarded_pwaff_from_expr(gv, shift[iname]))
+    callee_dom = graph.project_out(list(swept))
+
+    # }}}
+
+    # {{{ 2. index map from callee axes to source axes
+
+    from pymbolic.mapper.substitutor import make_subst_func
+
+    from loopy.symbolic import SubstitutionMapper
+    shift_mapper = SubstitutionMapper(make_subst_func({
+        iname: p.Variable(cax) + shift[iname]
+        for iname, cax in zip(swept, callee_axes, strict=True)}))
+    src_axes = src.axis_names
+    src_index_exprs = [shift_mapper(idx) for idx in index_tuple]
+
+    # Source axis names in the graph space must not collide with anything:
+    # use placeholders.
+    src_placeholders = tuple(vng("_lpy_src_ax") for _ in src_axes)
+
+    from loopy.diagnostic import ExpressionToAffineConversionError
+
+    def build_index_map(base: nisl.Set) -> nisl.Map:
+        extra_params: set[str] = set()
+        for idx in src_index_exprs:
+            extra_params |= get_dependencies(idx)
+        extra_params -= set(base.space.names)
+        if extra_params:
+            base = base.add_dims(DimType.param, sorted(extra_params))
+        g = base.add_dims(DimType.out, list(src_placeholders))
+        v = g.var_pw_affs
+        for ph, idx in zip(src_placeholders, src_index_exprs, strict=True):
+            try:
+                idx_pw = guarded_pwaff_from_expr(v, idx)
+            except ExpressionToAffineConversionError as e:
+                raise LoopyError(
+                        f"sub-array reference '{expr}': index expression "
+                        f"'{idx}' is not quasi-affine in the swept inames and "
+                        f"parameters ({e}). Sub-array references require "
+                        "quasi-affine subscripts; consider precomputing the "
+                        "argument into a temporary.") from e
+            g = g & v[ph].eq_set(idx_pw)
+        return g.as_map(list(callee_axes))
+
+    index_map = build_index_map(callee_dom)
+
+    # }}}
+
+    # {{{ 3. callee shape, containment in the source shape
+
+    callee_shape = callee_dom.project_out(sorted(outer_inames
+                                                 & callee_dom.space.param_names))
+    if outer_inames:
+        # The callee shape must not depend on non-swept inames: the callee
+        # cannot see them.
+        outer_ctx = callee_dom.params()
+        lhs = callee_shape.add_dims(
+                DimType.param,
+                sorted(callee_dom.space.param_names
+                       - callee_shape.space.param_names)) & outer_ctx
+        if not lhs.equals(callee_dom & outer_ctx):
+            raise LoopyError(
+                    f"sub-array reference '{expr}': the swept domain depends "
+                    f"on the non-swept inames {sorted(outer_inames)}; the "
+                    "callee shape cannot be expressed in its namespace")
+
+    if not src.is_unchecked:
+        src_ph_shape = src_shape.rename_dims(
+                list(zip(src_axes, src_placeholders, strict=True)))
+        accessed = index_map.range()
+        missing = sorted(accessed.space.param_names
+                         - src_ph_shape.space.param_names)
+        if missing:
+            src_ph_shape = src_ph_shape.add_dims(DimType.param, missing)
+        missing = sorted(src_ph_shape.space.param_names
+                         - accessed.space.param_names)
+        if missing:
+            accessed = accessed.add_dims(DimType.param, missing)
+        out_of_bounds = accessed - src_ph_shape
+        if not out_of_bounds.is_empty():
+            raise LoopyError(
+                    f"sub-array reference '{expr}' is not contained in the "
+                    f"shape '{src.stringify_shape()}' of '{name}': it "
+                    "accesses, e.g., the out-of-bounds index "
+                    f"{out_of_bounds.sample_point()} (in axes "
+                    f"{tuple(src_placeholders)} = {tuple(src_axes)})")
+
+    # }}}
+
+    # {{{ 7. injectivity
+
+    if not index_map.as_isl().is_injective():
+        raise LoopyError(
+                f"sub-array reference '{expr}' refers to some elements of "
+                f"'{name}' more than once (the mapping from swept inames to "
+                "array indices is not injective). This is not supported, as "
+                "it would invalidate race and dependency analysis in the "
+                "callee.")
+
+    # }}}
+
+    # {{{ 4./5. pull back the layout
+
+    from loopy.kernel.layout import rename_layout_axes
+    src_layout = rename_layout_axes(
+            cast("ArrayLayout", src.layout),
+            dict(zip(src_axes, src_placeholders, strict=True)))
+
+    from loopy.kernel.layout import SeparateLayout
+    if isinstance(src_layout, SeparateLayout):
+        # A view whose selector does not depend on the swept (callee) axes
+        # refers to a single storage object per call (the selector fiber,
+        # on which the child layout is injective): the callee sees that one
+        # object. Which object is chosen when lowering the call's start
+        # subscript (e.g. under unrolling of non-swept inames).
+        from constantdict import constantdict
+
+        from loopy.kernel.layout import (
+            LayoutError,
+            LayoutLoweringContext,
+            LogicalAccess,
+            _pw_aff_as_expr,
+        )
+        from loopy.symbolic import simplify_via_aff
+        index_env = {
+                ph: cast("ArithmeticExpression", idx)
+                for ph, idx in zip(src_placeholders, src_index_exprs,
+                                   strict=True)}
+        from loopy.kernel.layout import _subst
+        for sel in src_layout.selector_exprs:
+            sel_expr = simplify_via_aff(_subst(_pw_aff_as_expr(sel), index_env))
+            if get_dependencies(sel_expr) & set(callee_axes):
+                # FIXME: The design permits sweeping the selector, retaining
+                # the SeparateLayout in the callee descriptor and passing
+                # all objects. Not implemented yet.
+                raise LoopyError(
+                        f"sub-array reference '{expr}': the view of the "
+                        f"separate array '{name}' sweeps the storage-object "
+                        "selector. Passing several separate storage objects "
+                        "to a callable is not supported.")
+        try:
+            key = src_layout.object_key(
+                    LogicalAccess(callee_dom, constantdict(index_env)),
+                    LayoutLoweringContext(array_name=name))
+        except LayoutError:
+            # The selector depends on non-swept inames: the object is chosen
+            # at the call site. The child layout must then be the same for
+            # every object (which is checked below: per-object runtime
+            # strides would make it depend on non-swept inames).
+            src_layout = src_layout.child
+        else:
+            src_layout = src_layout.object_child(key)
+
+    # For the pullback, use the index map over all of the callee axes: its
+    # expressions are total, and restricting it to the callee shape would
+    # let ISL simplify away the dependence on singleton axes. Physical
+    # extents are set from the callee shape below.
+    pb_map = build_index_map(callee_dom.universe_like_me())
+    layout = pullback_layout(src_layout, pb_map)
+
+    # Rebase the terminal coordinate on the base point (all callee axes
+    # zero), where the call passes its pointer.
+    term = layout_terminal(layout)
+    zero_env = dict.fromkeys(callee_axes, 0)
+    from loopy.kernel.layout import _simplify, _subst
+    if isinstance(term, RectangularLayout):
+        # Origin zero by construction: the base point is at base_offset.
+        # Physical extents: those of the bounding box of the callee shape
+        # (whose lower bounds are zero), if known.
+        from loopy.diagnostic import StaticValueFindingError
+        from loopy.kernel.shape import shape_bounding_box
+        try:
+            bbox = dict(zip(callee_axes,
+                            shape_bounding_box(callee_shape, callee_axes),
+                            strict=True))
+        except (StaticValueFindingError, LoopyError, nisl.Error):
+            bbox = {}
+        # Axes the address does not depend on were left out by the pullback.
+        # Since the view is injective (checked above), they are singletons,
+        # and any stride is valid for them: put them back with stride zero
+        # so that the layout covers every logical axis.
+        rect_axes = {ax.logical_axis: ax for ax in term.axes}
+        from loopy.kernel.layout import RectangularPhysicalAxis
+        new_term = replace(term, base_offset=0, axes=tuple(
+            replace(rect_axes.get(cax,
+                                  RectangularPhysicalAxis(cax, 0, None, 0)),
+                    extent=(_simplify(bbox[cax][0] + bbox[cax][1])
+                            if cax in bbox else None))
+            for cax in callee_axes))
+    elif isinstance(term, LinearLayout):
+        base = _subst(term.expr, zero_env)
+        new_term = replace(term, expr=_simplify(term.expr - base))
+    else:
+        raise LoopyError(
+                f"sub-array reference '{expr}': passing arrays with layout "
+                f"'{type(term).__name__}' to callables is not supported")
+    layout = layout_with_terminal(layout, new_term)
+
+    # }}}
+
+    # {{{ 8. normalize names
+
+    # Constraints on parameters alone (e.g. those stating that the ranges of
+    # non-swept inames are nonempty) only state when the call executes at
+    # all; they are not part of the callee shape.
+    callee_shape = callee_shape.gist(callee_shape.params())
+    callee_shape = _drop_unused_params(callee_shape)
+    callee_shape = callee_shape.rename_dims(
+            list(zip(callee_axes, result_axes, strict=True)))
+    callee_shape = canonicalize_shape(callee_shape, result_axes)
+    layout = rename_layout_axes(
+            layout, dict(zip(callee_axes, result_axes, strict=True)))
+    layout = layout.align_to_shape(callee_shape)
+
+    result = Array(shape=callee_shape, axis_order=result_axes, layout=layout)
+
+    deps = (shape_depends_on(callee_shape)
+            | layout.depends_on(result_axes))
+    bad = deps & (all_inames | set(src_placeholders) | set(callee_axes))
+    if bad:
+        raise LoopyError(
+                f"sub-array reference '{expr}': the layout of the view "
+                f"depends on the inames {sorted(bad)} that are not swept; "
+                "the callee cannot see them")
+
+    result.validate(f"<view of '{name}'>")
+    return result
+
+    # }}}
+
+
 def get_arg_descriptor_for_expression(
             kernel: LoopKernel, expr: Expression) -> ArgDescriptor:
     """
     :returns: a :class:`ArrayArgDescriptor` or a :class:`ValueArgDescriptor`
         describing the argument expression *expr* which occurs
-        in a call in the code of *kernel*.
+        in a call in the code of *kernel*. For a :class:`~loopy.SubArrayRef`,
+        see :func:`get_sub_array_ref_array`.
     """
-    from loopy.kernel.data import ArrayArg, TemporaryVariable
-    from loopy.symbolic import SweptInameStrideCollector, pw_aff_to_expr
-
     if isinstance(expr, SubArrayRef):
-        aggregate = expr.subscript.aggregate
-        assert isinstance(aggregate, p.Variable)
-
-        name = aggregate.name
-        arg = kernel.get_var_descriptor(name)
-
-        if not isinstance(arg, (TemporaryVariable, ArrayArg)):
-            raise LoopyError(
-                f"unsupported argument type '{type(arg).__name__}' of '{arg.name}' "
-                "in call statement")
-
-        aspace = arg.address_space
-
-        from loopy.kernel.array import FixedStrideArrayDimTag as DimTag
-        sub_dim_tags = []
-        sub_shape = []
-
-        # This helps in identifying identities like
-        # "2*(i//2) + i%2" := "i"
-        # See the kernel in
-        # test_callables.py::test_shape_translation_through_sub_array_refs
-
-        from loopy.symbolic import simplify_using_aff
-        linearized_index = simplify_using_aff(
-                kernel,
-                sum(dim_tag.stride*iname for dim_tag, iname in
-                    zip(arg.dim_tags, expr.subscript.index_tuple, strict=True)))
-
-        strides_as_dict = SweptInameStrideCollector(
-                tuple(iname.name for iname in expr.swept_inames)
-                )(linearized_index)
-        sub_dim_tags = tuple(
-                # Not all swept inames necessarily occur in the expression.
-                DimTag(strides_as_dict.get(iname, 0))
-                for iname in expr.swept_inames)
-        sub_shape = tuple(
-                pw_aff_to_expr(
-                    kernel.get_iname_bounds(iname.name).upper_bound_pw_aff
-                    - kernel.get_iname_bounds(iname.name).lower_bound_pw_aff)+1
-                for iname in expr.swept_inames)
-
+        name = cast("p.Variable", expr.subscript.aggregate).name
+        array = get_sub_array_ref_array(kernel, expr)
+        ary = kernel.get_var_descriptor(name)
+        assert isinstance(ary, ArrayBase)
         return ArrayArgDescriptor(
-                address_space=aspace,
-                dim_tags=sub_dim_tags,
-                shape=sub_shape)
+                array=array,
+                address_space=cast("AddressSpace", ary.address_space))
     else:
         ExpressionIsScalarChecker(kernel)(expr)
         return ValueArgDescriptor()
@@ -367,6 +768,79 @@ def get_kw_pos_association(kernel: LoopKernel) -> tuple[dict[str, int], dict[int
             read_count += 1
 
     return kw_to_pos, pos_to_kw
+
+# }}}
+
+
+# {{{ callee argument specialization
+
+def rename_array_axes(array: Array, new_names: Sequence[str]) -> Array:
+    """Return *array* with its logical axes renamed (positionally) to
+    *new_names*."""
+    from loopy.kernel.layout import rename_layout_axes
+    from loopy.kernel.shape import canonicalize_shape
+
+    new_names = tuple(new_names)
+    old_names = array.axis_names
+    if old_names == new_names:
+        return array
+    if len(old_names) != len(new_names):
+        raise LoopyError(f"cannot rename {len(old_names)} axes to "
+                         f"{len(new_names)} names")
+    shape = array.shape
+    if shape is not auto:
+        assert isinstance(shape, nisl.Set)
+        tmp = [f"_lpy_tmp_ax_rename_{i}" for i in range(len(old_names))]
+        shape = shape.rename_dims(list(zip(old_names, tmp, strict=True)))
+        shape = shape.rename_dims(list(zip(tmp, new_names, strict=True)))
+        shape = canonicalize_shape(shape, new_names)
+    layout = array.layout
+    if layout is not auto:
+        layout = rename_layout_axes(
+                cast("ArrayLayout", layout),
+                dict(zip(old_names, new_names, strict=True)))
+    return Array(shape=shape, axis_order=new_names, layout=layout)
+
+
+def _callee_rank_is_known(callee_arg: ArrayBase) -> bool:
+    """Legacy ``shape=None`` (an unchecked shape with default axis names)
+    and ``shape=auto`` leave the rank of a callee argument open; it is then
+    determined by the caller."""
+    ary = callee_arg.array
+    if ary.axis_order is auto:
+        return False
+    if ary.is_unchecked:
+        from loopy.kernel.array import _is_default_axis_names
+        return not _is_default_axis_names(ary.axis_names)
+    return True
+
+
+def _specialize_callee_array_arg(callee_arg: ArrayBase,
+                                 descr: ArrayArgDescriptor) -> ArrayBase:
+    """Return *callee_arg* with its array replaced by that of *descr*
+    (whose free names must already be in the callee's namespace), keeping the
+    callee argument's own logical axis names."""
+    if _callee_rank_is_known(callee_arg):
+        new_array = rename_array_axes(descr.array, callee_arg.array.axis_names)
+    else:
+        new_array = descr.array
+
+    aspace_changed = (
+            getattr(callee_arg, "address_space", None) != descr.address_space)
+    # A pending legacy layout request is superseded by a descriptor with a
+    # known layout.
+    drop_request = (callee_arg.layout_request is not None
+                    and new_array.layout is not auto)
+    if new_array == callee_arg.array and not aspace_changed and not drop_request:
+        return callee_arg
+
+    kwargs: dict[str, Any] = {}
+    if new_array != callee_arg.array or drop_request:
+        kwargs["array"] = new_array
+        kwargs["layout_request"] = None
+    if aspace_changed:
+        kwargs["address_space"] = descr.address_space
+    return callee_arg.copy(**kwargs)
 
 # }}}
 
@@ -942,19 +1416,19 @@ class CallableKernel(InKernelCallable):
                         "expected to be an array, got a scalar.")
 
             if (isinstance(descr, ArrayArgDescriptor)
-                    and isinstance(callee_arg.shape, tuple)
-                    and descr.shape is not None
-                    and len(callee_arg.shape) != len(descr.shape)):
+                    and isinstance(callee_arg, ArrayBase)
+                    and _callee_rank_is_known(callee_arg)
+                    and callee_arg.array.num_axes != descr.array.num_axes):
                 raise LoopyError(f"In call to {self.subkernel.name}, '{arg_id}'"
                         " has a dimensionality mismatch, expected "
-                        f"{len(callee_arg.shape)}, got {len(descr.shape)}")
+                        f"{callee_arg.array.num_axes}, "
+                        f"got {descr.array.num_axes}")
 
             # }}}
 
             if isinstance(descr, ArrayArgDescriptor):
-                callee_arg = callee_arg.copy(shape=descr.shape,
-                                             dim_tags=descr.dim_tags,
-                                             address_space=descr.address_space)
+                assert isinstance(callee_arg, ArrayBase)
+                callee_arg = _specialize_callee_array_arg(callee_arg, descr)
             else:
                 # do nothing for a scalar arg.
                 assert isinstance(descr, ValueArgDescriptor)
@@ -972,10 +1446,13 @@ class CallableKernel(InKernelCallable):
         for arg in subkernel.args:
             kw = arg.name
             if isinstance(arg, ArrayBase):
-                new_arg_descriptor = (
-                        ArrayArgDescriptor(shape=arg.shape,
-                                           dim_tags=arg.dim_tags,
-                                           address_space=arg.address_space))
+                if arg.array.shape is auto:
+                    # not yet known: not represented
+                    new_arg_id_to_descr.pop(kw_to_pos[kw], None)
+                    continue
+                new_arg_descriptor: ArgDescriptor = ArrayArgDescriptor(
+                        array=arg.array,
+                        address_space=cast("AddressSpace", arg.address_space))
             else:
                 assert isinstance(arg, ValueArg)
                 new_arg_descriptor = ValueArgDescriptor()
@@ -1036,9 +1513,9 @@ class CallableKernel(InKernelCallable):
         arg_id_to_descr: Mapping[str | int, ArgDescriptor] = {}
         for pos, kw in pos_to_kw.items():
             arg = self.subkernel.arg_dict[kw]
+            assert isinstance(arg, ArrayBase)
             arg_id_to_descr[pos] = ArrayArgDescriptor(
-                    shape=arg.shape,
-                    dim_tags=arg.dim_tags,
+                    array=arg.array,
                     address_space=AddressSpace.GLOBAL)
 
         return self.copy(subkernel=self.subkernel,

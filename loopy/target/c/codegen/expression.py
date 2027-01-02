@@ -57,7 +57,7 @@ from loopy.symbolic import (
 from loopy.target.c import CExpression
 from loopy.type_inference import TypeInferenceMapper, TypeReader
 from loopy.types import LoopyType, NumpyType
-from loopy.typing import is_integer, not_none
+from loopy.typing import auto as lp_auto, is_integer, not_none
 
 
 if TYPE_CHECKING:
@@ -65,6 +65,7 @@ if TYPE_CHECKING:
 
     from loopy import LinearSubscript, LoopKernel, TaggedVariable
     from loopy.codegen import CodeGenerationState
+    from loopy.kernel.layout import ArrayLayout
     from loopy.symbolic import TypeCast
 
 
@@ -206,20 +207,14 @@ class ExpressionToCExpressionMapper(IdentityMapper[[TypeContext]]):
             arg = self.kernel.arg_dict[expr.name]
             from loopy.kernel.array import ArrayBase
             if isinstance(arg, ArrayBase):
-                if arg.shape == ():
-                    if arg.offset:
-
-                        from loopy.kernel.array import _apply_offset
-                        from loopy.symbolic import simplify_using_aff
-
-                        subscript = _apply_offset(0, arg)
-                        return self.make_subscript(
-                                arg,
-                                var(expr.name),
-                                simplify_using_aff(
-                                    self.kernel, self.rec_arith(subscript, "i")))
-                    else:
+                if arg.array.axis_order == ():
+                    # unsubscripted reference to a zero-dimensional array
+                    # argument: lower the (empty) access through its layout,
+                    # which accounts for any offset.
+                    subscript = self._unsubscripted_element_index(arg)
+                    if is_integer(subscript) and subscript == 0:
                         return var(expr.name)[0]
+                    return self.make_subscript(arg, var(expr.name), subscript)
                 else:
                     raise RuntimeError("unsubscripted reference to array '%s'"
                             % expr.name)
@@ -230,7 +225,11 @@ class ExpressionToCExpressionMapper(IdentityMapper[[TypeContext]]):
             temporary = self.kernel.temporary_variables[expr.name]
             if (temporary.base_storage
                     or temporary.address_space == AddressSpace.GLOBAL):
-                postproc = lambda x: x[0]  # ruff:ignore[lambda-assignment]
+                # The temporary is a pointer: dereference it at the element
+                # index of its (zero-dimensional) storage, which includes
+                # any offset into base storage.
+                tv_subscript = self._unsubscripted_element_index(temporary)
+                postproc = lambda x: x[tv_subscript]  # ruff:ignore[lambda-assignment]
 
         result = self.kernel.mangle_symbol(self.codegen_state.ast_builder, expr.name)
         if result is not None:
@@ -270,24 +269,36 @@ class ExpressionToCExpressionMapper(IdentityMapper[[TypeContext]]):
 
         ary = self.find_array(expr)
 
-        from pymbolic import evaluate
-
-        from loopy.kernel.array import get_access_info
+        from loopy.kernel.array import _instance_axis_positions
+        from loopy.kernel.layout import (
+            ImageCoordinate,
+            LinearCoordinate,
+            RectangularLayout,
+            ScalarLane,
+            VectorCoordinate,
+            layout_terminal,
+        )
         from loopy.symbolic import simplify_using_aff
+
+        # Storage-instance indices are kept verbatim for the current-instance
+        # proof: simplification on the (possibly slabbed) kernel domain could
+        # lose their relation to the hardware IDs.
+        inst_positions = _instance_axis_positions(ary)
         index_tuple = tuple(
-                simplify_using_aff(self.kernel, cast("ArithmeticExpression", idx))
-                for idx in expr.index_tuple)
+                cast("ArithmeticExpression", idx) if i in inst_positions
+                else simplify_using_aff(self.kernel,
+                                        cast("ArithmeticExpression", idx))
+                for i, idx in enumerate(expr.index_tuple))
 
-        access_info = get_access_info(self.kernel, ary, index_tuple,
-                lambda expr: evaluate(expr, self.codegen_state.var_subst_map),
-                self.codegen_state.vectorization_info)
+        lowered = self.lower_access(ary, index_tuple)
+        coord = lowered.coordinate
 
-        from loopy.kernel.data import ArrayArg, ConstantArg, ImageArg, TemporaryVariable
+        from loopy.kernel.data import ArrayArg, TemporaryVariable
 
-        if isinstance(ary, ImageArg):
+        if isinstance(coord, ImageCoordinate):
             extra_axes = 0
 
-            num_target_axes = ary.num_target_axes()
+            num_target_axes = len(coord.coordinates)
             if num_target_axes in [1, 2]:
                 idx_vec_type = "float2"
                 extra_axes = 2-num_target_axes
@@ -298,10 +309,12 @@ class ExpressionToCExpressionMapper(IdentityMapper[[TypeContext]]):
                 raise LoopyError("unsupported number (%d) of target axes in image"
                         % num_target_axes)
 
-            idx_tuple = expr.index_tuple[::-1] + (0,) * extra_axes
+            # OpenCL image coordinates are ordered fastest-varying first,
+            # i.e. in reverse target-axis order.
+            idx_tuple = coord.coordinates[::-1] + (0,) * extra_axes
 
             base_access = var("read_imagef")(
-                    var(ary.name),
+                    var(lowered.storage.name),
                     var("loopy_sampler"),
                     var("(%s)" % idx_vec_type)(*self.rec(idx_tuple, "i")))
 
@@ -316,34 +329,38 @@ class ExpressionToCExpressionMapper(IdentityMapper[[TypeContext]]):
                 raise NotImplementedError(
                         "non-floating-point images not supported for now")
 
-        elif isinstance(ary, (ArrayArg, TemporaryVariable, ConstantArg)):
-            if len(access_info.subscripts) == 0:
-                if (
-                        isinstance(ary, (ConstantArg, ArrayArg)) or
-                        (isinstance(ary, TemporaryVariable) and ary.base_storage)):
-                    # unsubscripted global args are pointers
-                    result = self.make_subscript(
-                            ary,
-                            make_var(access_info.array_name),
-                            (0,))
+        elif isinstance(ary, (ArrayArg, TemporaryVariable)):
+            selection = None
+            if isinstance(coord, VectorCoordinate):
+                selection = coord.selection
+                coord = coord.child
 
-                else:
-                    # unsubscripted temp vars are scalars
-                    # (unless they use base_storage)
-                    result = make_var(access_info.array_name)
+            if not isinstance(coord, LinearCoordinate):
+                raise LoopyError(f"unsupported lowered coordinate '{coord}' "
+                                 f"for access to '{ary.name}'")
 
+            assert ary.array.layout is not lp_auto
+            term = layout_terminal(cast("ArrayLayout", ary.array.layout))
+            if (isinstance(term, RectangularLayout) and not term.axes
+                    and isinstance(ary, TemporaryVariable)
+                    and not ary.base_storage):
+                # Temporaries whose storage is a single (scalar or vector)
+                # element are declared as scalars (unless they use
+                # base_storage).
+                result = make_var(lowered.storage.name)
             else:
-                subscript, = access_info.subscripts
                 result = self.make_subscript(
                         ary,
-                        make_var(access_info.array_name),
+                        make_var(lowered.storage.name),
                         flatten(self.rec_arith(
-                            simplify_using_aff(self.kernel, subscript), "i")))
+                            simplify_using_aff(self.kernel, coord.element_index),
+                            "i")))
 
-            if access_info.vector_index is not None:
+            if isinstance(selection, ScalarLane):
                 return self.codegen_state.ast_builder.add_vector_access(
-                    result, access_info.vector_index)
+                    result, selection.lane)
             else:
+                # whole-vector access (or no vector layout)
                 return result
 
         else:
@@ -359,14 +376,23 @@ class ExpressionToCExpressionMapper(IdentityMapper[[TypeContext]]):
         if expr.aggregate.name in self.kernel.arg_dict:
             arg = self.kernel.arg_dict[expr.aggregate.name]
 
-            from loopy.kernel.data import ImageArg
-            if isinstance(arg, ImageArg):
+            from loopy.kernel.data import is_image_arg
+            if is_image_arg(arg):
                 raise RuntimeError("linear indexing is not supported on images: %s"
                         % expr)
 
             else:
-                # GlobalArg
-                offset = Variable(arg.offset) if arg.offset else 0
+                # GlobalArg: linear subscripts index the terminal storage
+                # relative to the layout's base offset.
+                from loopy.kernel.layout import RectangularLayout, layout_terminal
+                if arg.array.layout is lp_auto:
+                    raise LoopyError(f"array '{arg.name}' does not have a "
+                                     "resolved layout at code generation time")
+                term = layout_terminal(cast("ArrayLayout", arg.array.layout))
+                offset: ArithmeticExpression = 0
+                if isinstance(term, RectangularLayout):
+                    assert term.base_offset is not lp_auto
+                    offset = cast("ArithmeticExpression", term.base_offset)
 
                 return self.make_subscript(
                         arg,
@@ -383,6 +409,51 @@ class ExpressionToCExpressionMapper(IdentityMapper[[TypeContext]]):
 
     def make_subscript(self, array, base_expr, subscript):
         return base_expr[subscript]
+
+    def _unsubscripted_element_index(self, ary) -> ArithmeticExpression:
+        """Return the (code-mapped) element index at which an unsubscripted
+        reference to the pointer-backed array *ary* is dereferenced."""
+        from loopy.kernel.layout import (
+            LinearCoordinate,
+            RectangularLayout,
+            VectorCoordinate,
+            layout_terminal,
+        )
+        from loopy.symbolic import simplify_using_aff
+
+        if ary.array.layout is lp_auto:
+            raise LoopyError(f"array '{ary.name}' does not have a resolved "
+                             "layout at code generation time")
+
+        if ary.array.axis_order == ():
+            coord = self.lower_access(ary, ()).coordinate
+            if isinstance(coord, VectorCoordinate):
+                coord = coord.child
+            if not isinstance(coord, LinearCoordinate):
+                raise LoopyError("unsubscripted reference to "
+                        f"non-linear array '{ary.name}'")
+            subscript = coord.element_index
+        else:
+            term = layout_terminal(cast("ArrayLayout", ary.array.layout))
+            subscript = 0
+            if isinstance(term, RectangularLayout):
+                assert term.base_offset is not lp_auto
+                subscript = cast("ArithmeticExpression", term.base_offset)
+
+        if is_integer(subscript):
+            return subscript
+        return cast("ArithmeticExpression", simplify_using_aff(
+                self.kernel, self.rec_arith(subscript, "i")))
+
+    def lower_access(self, ary, index_tuple):
+        """Lower ``ary[index_tuple]`` through the array's layout in the
+        current code generation state. See
+        :func:`loopy.kernel.array.lower_array_access`."""
+        from loopy.kernel.array import lower_array_access
+        return lower_array_access(self.kernel, ary, index_tuple,
+                self.codegen_state.implemented_domain,
+                self.codegen_state.vectorization_info,
+                var_subst_map=self.codegen_state.var_subst_map)
 
     def _map_integer_div_operator(self,
                 base_func_name: str,
