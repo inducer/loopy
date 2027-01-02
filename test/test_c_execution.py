@@ -406,6 +406,19 @@ def test_c_int_pow(dtype, exponent):
     np.testing.assert_allclose(out, a.astype(np.float64)**exponent)
 
 
+@pytest.mark.parametrize("dtype", [np.int32, np.int64])
+def test_c_isnan_int(dtype):
+    knl = lp.make_kernel(
+            "{[i]: 0<=i<n}",
+            "out[i] = isnan(a[i])",
+            target=lp.ExecutableCTarget())
+    a = np.arange(5, dtype=dtype)
+
+    _evt, (out,) = knl(a=a)
+
+    assert not out.any()
+
+
 if __name__ == "__main__":
     import sys
     if len(sys.argv) > 1:
