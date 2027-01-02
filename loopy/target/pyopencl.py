@@ -699,7 +699,7 @@ def generate_value_arg_setup(
 
         if not options.skip_arg_checks:
             gen(If(f"{passed_name} is None",
-                Raise('RuntimeError("input argument \'{var_descr.name}\' '
+                Raise(f'RuntimeError("input argument \'{var_descr.name}\' '
                         'must be supplied")')))
 
         if var_descr.dtype.is_composite():
